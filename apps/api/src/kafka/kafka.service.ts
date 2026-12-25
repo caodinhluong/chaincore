@@ -1,12 +1,22 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Consumer, Kafka, Producer } from 'kafkajs';
 import { RlsDbService } from '../db/rls.service';
+import { SseEventService } from '../events/sse.service';
 
 export const TOPICS = [
   'chaincore.pos.recorded',
+  'chaincore.audit.updated',
   'chaincore.shrinkage.alert',
   'chaincore.royalty.settled',
+  'chaincore.supply.delivered',
 ] as const;
+
+export type ChainCoreTopic = (typeof TOPICS)[number];
+
+export interface EventTenantScope {
+  partnerId?: number | null;
+  storeId?: number | null;
+}
 
 @Injectable()
 export class KafkaStreamService implements OnModuleInit, OnModuleDestroy {
@@ -15,19 +25,30 @@ export class KafkaStreamService implements OnModuleInit, OnModuleDestroy {
   private consumer: Consumer | null = null;
   public connected = false;
 
-  constructor(private readonly db: RlsDbService) {}
+  constructor(
+    @Inject(RlsDbService) private readonly db: RlsDbService,
+    @Inject(SseEventService) private readonly sse: SseEventService,
+  ) {}
 
   async onModuleInit() {
+    if ((process.env.KAFKA_DISABLED || 'false').toLowerCase() === 'true') {
+      this.connected = false;
+      this.logger.warn('Kafka disabled via KAFKA_DISABLED=true; using DB fallback.');
+      return;
+    }
+
     const brokers = (process.env.KAFKA_BROKERS || 'localhost:19092')
       .split(',')
       .map((b) => b.trim())
       .filter(Boolean);
 
     const kafka = new Kafka({
-      clientId: 'chaincore-api',
+      clientId: 'chaincore-api-v2',
       brokers,
       retry: { initialRetryTime: 300, retries: 6 },
     });
+
+    const groupId = process.env.KAFKA_GROUP_ID || 'chaincore-audit-consumer-v2';
 
     try {
       const admin = kafka.admin();
@@ -41,23 +62,33 @@ export class KafkaStreamService implements OnModuleInit, OnModuleDestroy {
       this.producer = kafka.producer();
       await this.producer.connect();
 
-      this.consumer = kafka.consumer({ groupId: 'chaincore-audit-consumer' });
+      this.consumer = kafka.consumer({ groupId });
       await this.consumer.connect();
       for (const topic of TOPICS) {
-        await this.consumer.subscribe({ topic, fromBeginning: true });
+        await this.consumer.subscribe({ topic, fromBeginning: false });
       }
       await this.consumer.run({
         eachMessage: async ({ topic, message }) => {
           const key = message.key?.toString() || 'event';
           const raw = message.value?.toString() || '{}';
           try {
-            await this.db.adminPool.query(
-              `INSERT INTO stream_events_log (topic, event_key, payload_json, transport)
-               VALUES ($1, $2, $3::jsonb, 'redpanda')`,
-              [topic, key, raw],
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+            const partnerId =
+              typeof parsed.partnerId === 'number' ? parsed.partnerId : null;
+            const storeId =
+              typeof parsed.storeId === 'number' ? parsed.storeId : null;
+
+            await this.db.insertStreamEventAsSystem(
+              topic,
+              key,
+              partnerId,
+              storeId,
+              raw,
+              'redpanda',
             );
+            this.sse.publishToTenant(topic, partnerId, storeId, parsed);
           } catch (err) {
-            this.logger.warn(`Failed persisting consumed event: ${err}`);
+            this.logger.warn(`Failed persisting consumed Redpanda event: ${err}`);
           }
         },
       });
@@ -75,8 +106,22 @@ export class KafkaStreamService implements OnModuleInit, OnModuleDestroy {
     await this.producer?.disconnect().catch(() => {});
   }
 
-  async publish(topic: (typeof TOPICS)[number], key: string, payload: Record<string, unknown>) {
-    const serialized = JSON.stringify({ ...payload, emittedAt: new Date().toISOString() });
+  async publish(
+    topic: ChainCoreTopic,
+    key: string,
+    payload: Record<string, unknown>,
+    scope: EventTenantScope = {},
+  ): Promise<'redpanda' | 'local_fallback'> {
+    const partnerId = scope.partnerId ?? (typeof payload.partnerId === 'number' ? payload.partnerId : null);
+    const storeId = scope.storeId ?? (typeof payload.storeId === 'number' ? payload.storeId : null);
+    const enriched = {
+      ...payload,
+      partnerId,
+      storeId,
+      emittedAt: new Date().toISOString(),
+    };
+    const serialized = JSON.stringify(enriched);
+
     if (this.connected && this.producer) {
       await this.producer.send({
         topic,
@@ -85,11 +130,15 @@ export class KafkaStreamService implements OnModuleInit, OnModuleDestroy {
       return 'redpanda';
     }
 
-    await this.db.adminPool.query(
-      `INSERT INTO stream_events_log (topic, event_key, payload_json, transport)
-       VALUES ($1, $2, $3::jsonb, 'local_fallback')`,
-      [topic, key, serialized],
+    await this.db.insertStreamEventAsSystem(
+      topic,
+      key,
+      partnerId,
+      storeId,
+      serialized,
+      'local_fallback',
     );
+    this.sse.publishToTenant(topic, partnerId, storeId, enriched);
     return 'local_fallback';
   }
 }

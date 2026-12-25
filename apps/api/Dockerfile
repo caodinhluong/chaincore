@@ -3,7 +3,7 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm install
 COPY . .
-RUN npm test
+RUN npm run test:cov
 RUN npm run build
 
 FROM node:22-alpine AS runner

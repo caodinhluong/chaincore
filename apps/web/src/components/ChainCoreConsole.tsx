@@ -1,112 +1,229 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
   Coins,
+  Download,
+  PackageCheck,
   Radio,
   ShieldAlert,
   ShieldCheck,
   Store,
+  Truck,
+  Wrench,
 } from "lucide-react";
+import AuthGate from "@/components/AuthGate";
 import {
-  TENANT_PRESETS,
+  buildSseUrl,
+  clearSession,
+  createSupplyOrder,
+  deliverSupplyOrder,
+  dispatchSupplyOrder,
+  disputeRoyaltyInvoice,
+  downloadCsv,
   fetchBomVariance,
+  fetchCatalog,
   fetchEvents,
+  fetchMe,
   fetchRoyalties,
   fetchStores,
+  fetchSupplyOrders,
   fmtVND,
+  getStoredSession,
+  payRoyaltyInvoice,
   recordPosSale,
   settleStoreRoyalty,
+  upsertInventoryAudit,
+  voidRoyaltyInvoice,
+  type AuthSession,
   type BomVarianceResponse,
+  type CatalogResponse,
   type RoyaltyInvoiceRow,
   type StoreRow,
   type StreamEventRow,
-  type TenantPreset,
+  type SupplyOrderRow,
 } from "@/lib/api";
+import {
+  canDispatchOrVoid,
+  canSettleOrPay,
+  invoiceStatusBadgeClass,
+  supplyStatusBadgeClass,
+} from "@/lib/chaincore-helpers";
 
 export default function ChainCoreConsole() {
-  const [tenant, setTenant] = useState<TenantPreset>(TENANT_PRESETS[0]);
+  const [session, setSession] = useState<AuthSession | null>(null);
+  const [booting, setBooting] = useState(true);
+
   const [rlsProof, setRlsProof] = useState<{ db_user: string; rls_role: string } | null>(null);
   const [stores, setStores] = useState<StoreRow[]>([]);
+  const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [selectedStoreId, setSelectedStoreId] = useState<number | null>(null);
   const [bom, setBom] = useState<BomVarianceResponse | null>(null);
   const [invoices, setInvoices] = useState<RoyaltyInvoiceRow[]>([]);
+  const [supplyOrders, setSupplyOrders] = useState<SupplyOrderRow[]>([]);
   const [events, setEvents] = useState<StreamEventRow[]>([]);
   const [redpandaUp, setRedpandaUp] = useState(false);
 
-  const [tab, setTab] = useState<"bom" | "royalties" | "events">("bom");
+  // Quick POS sale form state
+  const [posMenuId, setPosMenuId] = useState<number>(1);
+  const [posQty, setPosQty] = useState<number>(20);
+
+  // Physical audit remediation form state (default ingredientId 3 = ING-PEARL)
+  const [auditIngId, setAuditIngId] = useState<number>(3);
+  const [auditOpening, setAuditOpening] = useState<number>(25000);
+  const [auditReceived, setAuditReceived] = useState<number>(70000);
+  const [auditClosing, setAuditClosing] = useState<number>(21560);
+
+  // Central Kitchen supply order form state
+  const [supplyStoreId, setSupplyStoreId] = useState<number>(1);
+  const [supplyIngId, setSupplyIngId] = useState<number>(1);
+  const [supplyQty, setSupplyQty] = useState<number>(1000);
+  const [supplyNotes, setSupplyNotes] = useState<string>("Scheduled Central Kitchen restock");
+
+  const [tab, setTab] = useState<"bom" | "royalties" | "supply" | "events">("bom");
+  const [sseState, setSseState] = useState<"CONNECTING" | "LIVE" | "OFFLINE">("OFFLINE");
+  const [lastLiveTopic, setLastLiveTopic] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
-  const loadTenantScope = useCallback(async (t: TenantPreset) => {
-    const [stRes, royRes, evRes] = await Promise.all([
-      fetchStores(t),
-      fetchRoyalties(t),
-      fetchEvents(t),
-    ]);
-    setRlsProof(stRes.rlsProof);
-    setStores(stRes.stores);
-    setInvoices(royRes.invoices);
-    setEvents(evRes.events);
-    setRedpandaUp(evRes.redpandaConnected);
+  const refreshSeqRef = useRef(0);
+  const sseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    if (stRes.stores.length > 0) {
-      setSelectedStoreId((prev) =>
-        prev && stRes.stores.some((s) => s.id === prev) ? prev : stRes.stores[0].id
-      );
-    } else {
-      setSelectedStoreId(null);
-      setBom(null);
+  const canSettle = canSettleOrPay(session?.user.role);
+  const isHq = canDispatchOrVoid(session?.user.role);
+
+  useEffect(() => {
+    const saved = getStoredSession();
+    if (!saved) {
+      setBooting(false);
+      return;
     }
+    fetchMe()
+      .then((user) => setSession({ token: saved.token, user }))
+      .catch(() => {
+        clearSession();
+        setSession(null);
+      })
+      .finally(() => setBooting(false));
   }, []);
 
-  useEffect(() => {
-    setBanner(null);
-    loadTenantScope(tenant).catch((e) =>
-      setBanner({ kind: "err", text: e instanceof Error ? e.message : "API unreachable" })
-    );
-  }, [tenant, loadTenantScope]);
-
-  useEffect(() => {
-    if (!selectedStoreId) return;
-    fetchBomVariance(selectedStoreId, tenant)
-      .then(setBom)
-      .catch((e) => setBanner({ kind: "err", text: e instanceof Error ? e.message : "BOM failed" }));
-  }, [selectedStoreId, tenant]);
-
-  const handleSettle = async () => {
-    if (!selectedStoreId) return;
-    setBusy(true);
-    setBanner(null);
+  const refreshAll = useCallback(async () => {
+    if (!session) return;
+    const seq = ++refreshSeqRef.current;
     try {
-      const res = await settleStoreRoyalty(selectedStoreId, tenant);
-      setBanner({
-        kind: "ok",
-        text: `Settled ${res.invoice.invoice_code} (${fmtVND(res.invoice.total_due_vnd)}) and published to Redpanda/Kafka (${res.eventTransport})!`,
-      });
-      await loadTenantScope(tenant);
+      const [stRes, catRes, royRes, supRes, evRes] = await Promise.all([
+        fetchStores(),
+        fetchCatalog(),
+        fetchRoyalties(),
+        fetchSupplyOrders(),
+        fetchEvents(),
+      ]);
+      if (seq !== refreshSeqRef.current) return;
+      setRlsProof(stRes.rlsProof);
+      setStores(stRes.stores);
+      setCatalog(catRes);
+      setInvoices(royRes.invoices);
+      setSupplyOrders(supRes.orders);
+      setEvents(evRes.events);
+      setRedpandaUp(evRes.redpandaConnected);
+
+      if (stRes.stores.length > 0) {
+        setSelectedStoreId((prev) =>
+          prev && stRes.stores.some((s) => s.id === prev) ? prev : stRes.stores[0].id,
+        );
+        setSupplyStoreId((prev) =>
+          stRes.stores.some((s) => s.id === prev) ? prev : stRes.stores[0].id,
+        );
+      } else {
+        setSelectedStoreId(null);
+        setBom(null);
+      }
     } catch (e) {
-      setBanner({ kind: "err", text: e instanceof Error ? e.message : "Settlement failed" });
-    } finally {
-      setBusy(false);
+      if (seq !== refreshSeqRef.current) return;
+      setBanner({
+        kind: "err",
+        text: e instanceof Error ? e.message : "Unable to reach ChainCore API",
+      });
     }
+  }, [session]);
+
+  useEffect(() => {
+    if (!session) {
+      setSseState("OFFLINE");
+      return;
+    }
+    setSseState("CONNECTING");
+    const es = new EventSource(buildSseUrl(session.token));
+    es.addEventListener("connected", () => setSseState("LIVE"));
+    es.addEventListener("chaincore_event", (ev) => {
+      setSseState("LIVE");
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data);
+        if (parsed?.topic) setLastLiveTopic(`Live Kafka Event: ${parsed.topic}`);
+      } catch {
+        // ignore
+      }
+      if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
+      sseTimerRef.current = setTimeout(() => {
+        refreshAll();
+      }, 150);
+    });
+    es.onerror = () => setSseState("OFFLINE");
+    return () => {
+      if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
+      es.close();
+    };
+  }, [session, refreshAll]);
+
+  useEffect(() => {
+    if (session) refreshAll();
+  }, [session, refreshAll]);
+
+  useEffect(() => {
+    if (!session || !selectedStoreId) return;
+    fetchBomVariance(selectedStoreId)
+      .then((res) => {
+        setBom(res);
+        const match = res.audits.find((a) => a.ingredientId === auditIngId);
+        if (match) {
+          setAuditOpening(match.openingQty);
+          setAuditReceived(match.receivedQty);
+          setAuditClosing(match.closingQty);
+        }
+      })
+      .catch((e) => setBanner({ kind: "err", text: e instanceof Error ? e.message : "BOM failed" }));
+  }, [session, selectedStoreId, auditIngId]);
+
+  const handleLogout = () => {
+    clearSession();
+    setSession(null);
+    setRlsProof(null);
+    setStores([]);
+    setSelectedStoreId(null);
+    setBom(null);
+    setInvoices([]);
+    setSupplyOrders([]);
+    setEvents([]);
+    setBanner(null);
+    setLastLiveTopic(null);
   };
 
   const handleCrossTenantProbe = async () => {
+    if (!session) return;
     setBusy(true);
     setBanner(null);
-    // Deliberately try writing into rival Store #3 (Partner 2) when scoped to Partner 1 / Store 1 (or Store #1 when scoped to Partner 2 / Store 3)
-    const rivalStore = tenant.partnerId === 2 ? { partnerId: 1, storeId: 1 } : { partnerId: 2, storeId: 3 };
+    const rival =
+      session.user.partnerId === 2 ? { partnerId: 1, storeId: 1 } : { partnerId: 2, storeId: 3 };
     try {
-      await recordPosSale(tenant, { ...rivalStore, menuItemId: 1, qtySold: 10 });
+      await recordPosSale({ ...rival, menuItemId: 1, qtySold: 5 });
       setBanner({
         kind: "ok",
-        text: `Write succeeded because active role is HQ (unrestricted top-level franchisor). Switch to Partner or Store role to verify PostgreSQL RLS kernel block!`,
+        text: "Write succeeded because active JWT role is HQ (unrestricted top-level franchisor). Switch to Partner or Store tenant to verify PostgreSQL FORCE RLS kernel block!",
       });
-      await loadTenantScope(tenant);
+      await refreshAll();
     } catch (e) {
       setBanner({
         kind: "err",
@@ -117,74 +234,290 @@ export default function ChainCoreConsole() {
     }
   };
 
+  const handleRecordPos = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedStoreId) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await recordPosSale({
+        storeId: selectedStoreId,
+        menuItemId: posMenuId,
+        qtySold: posQty,
+      });
+      setBanner({
+        kind: "ok",
+        text: `Recorded ${posQty} POS unit(s) for store #${selectedStoreId} (emitted via ${res.eventTransport}).`,
+      });
+      await refreshAll();
+      const refreshedBom = await fetchBomVariance(selectedStoreId);
+      setBom(refreshedBom);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : "POS record failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitAudit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedStoreId) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await upsertInventoryAudit(selectedStoreId, {
+        ingredientId: auditIngId,
+        openingQty: auditOpening,
+        receivedQty: auditReceived,
+        closingQty: auditClosing,
+      });
+      setBom(res.analysis);
+      setBanner({
+        kind: "ok",
+        text: `Updated physical audit — Peak Shrinkage: ${res.analysis.explosion.maxShrinkagePct}% (${
+          res.analysis.explosion.brandCompliant ? "BRAND COMPLIANT" : "SHRINKAGE BREACH"
+        }) via ${res.eventTransport}.`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Audit update failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSettle = async () => {
+    if (!selectedStoreId) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await settleStoreRoyalty(selectedStoreId);
+      setBanner({
+        kind: "ok",
+        text: `Settled ${res.invoice.invoice_code} (${fmtVND(res.invoice.total_due_vnd)}) via ${res.eventTransport}!`,
+      });
+      await refreshAll();
+      setTab("royalties");
+    } catch (e) {
+      setBanner({ kind: "err", text: e instanceof Error ? e.message : "Settlement failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePayInvoice = async (id: number) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await payRoyaltyInvoice(id);
+      setBanner({
+        kind: "ok",
+        text: `Marked ${res.invoice.invoice_code} PAID (${res.eventTransport}).`,
+      });
+      await refreshAll();
+    } catch (e) {
+      setBanner({ kind: "err", text: e instanceof Error ? e.message : "Payment failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisputeInvoice = async (id: number) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await disputeRoyaltyInvoice(id, "Variance audit under regional review");
+      setBanner({ kind: "ok", text: `Disputed ${res.invoice.invoice_code}.` });
+      await refreshAll();
+    } catch (e) {
+      setBanner({ kind: "err", text: e instanceof Error ? e.message : "Dispute failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVoidInvoice = async (id: number) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await voidRoyaltyInvoice(id);
+      setBanner({ kind: "ok", text: `Voided ${res.invoice.invoice_code} (period unlocked for re-settlement).` });
+      await refreshAll();
+    } catch (e) {
+      setBanner({ kind: "err", text: e instanceof Error ? e.message : "Void failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateSupply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await createSupplyOrder({
+        storeId: supplyStoreId,
+        notes: supplyNotes,
+        items: [{ ingredientId: supplyIngId, qtyOrdered: supplyQty }],
+      });
+      setBanner({
+        kind: "ok",
+        text: `Created Central Kitchen order ${res.order.order_code} (${fmtVND(res.order.total_cost_vnd)}).`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Supply order failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDispatchSupply = async (id: number) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await dispatchSupplyOrder(id);
+      setBanner({ kind: "ok", text: `HQ Central Kitchen dispatched ${res.order.order_code}.` });
+      await refreshAll();
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Dispatch failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeliverSupply = async (id: number) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await deliverSupplyOrder(id);
+      setBanner({
+        kind: "ok",
+        text: `Delivered ${res.order.order_code} — atomically credited received_qty (${res.eventTransport})!`,
+      });
+      await refreshAll();
+      if (selectedStoreId) {
+        const refreshedBom = await fetchBomVariance(selectedStoreId);
+        setBom(refreshedBom);
+      }
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Delivery failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportCsv = async (path: string, filename: string) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      await downloadCsv(path, filename);
+      setBanner({ kind: "ok", text: `Downloaded ${filename} (RLS-scoped RFC 4180 CSV).` });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : "CSV export failed" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (booting) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-xs text-slate-400">
+        Initializing ChainCore v2.0...
+      </div>
+    );
+  }
+
+  if (!session) {
+    return <AuthGate onAuthenticated={(s) => setSession(s)} />;
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/90 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-3.5">
+      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/95 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-5 py-3.5">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-fuchsia-600 to-indigo-600 shadow-lg shadow-fuchsia-500/20">
               <Building2 className="h-5 w-5 text-white" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-base font-bold text-white">ChainCore</h1>
                 <span className="rounded-full border border-fuchsia-500/40 bg-fuchsia-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-fuchsia-300">
-                  PostgreSQL RLS + Redpanda Kafka
+                  v2.0 • FORCE RLS + Redpanda Kafka
+                </span>
+                <span
+                  data-testid="sse-status"
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                    sseState === "LIVE"
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                      : "border-slate-700 bg-slate-900 text-slate-400"
+                  }`}
+                >
+                  {sseState === "LIVE" ? "● LIVE SSE" : `○ ${sseState}`}
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Hierarchical Multi-Tenant Franchise BOM Explosion &amp; Royalty Settlement
+                {lastLiveTopic ??
+                  `${session.user.displayName} (${session.user.email}) — Cryptographic Multi-Tenant Franchise Console`}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={tenant.id}
-              onChange={(e) => {
-                const next = TENANT_PRESETS.find((p) => p.id === e.target.value);
-                if (next) setTenant(next);
-              }}
-              className="rounded-lg border border-fuchsia-500/50 bg-slate-900 px-3 py-2 text-xs font-semibold text-fuchsia-200 focus:outline-none"
+            <span
+              data-testid="active-role"
+              className="rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/10 px-2.5 py-1.5 font-mono text-[11px] font-bold text-fuchsia-200"
             >
-              {TENANT_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.badge} — {p.label}
-                </option>
-              ))}
-            </select>
-
+              {session.user.role}
+            </span>
             <button
+              type="button"
+              data-testid="btn-rls-probe"
               onClick={handleCrossTenantProbe}
               disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
             >
               <ShieldAlert className="h-3.5 w-3.5" />
               Test Cross-Tenant RLS Block
+            </button>
+            <button
+              type="button"
+              data-testid="logout-btn"
+              onClick={handleLogout}
+              className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+            >
+              Switch Tenant
             </button>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-7xl space-y-5 px-5 py-6">
-        {/* PostgreSQL Kernel RLS Live Proof Banner */}
+        {/* PostgreSQL Kernel FORCE RLS Live Proof Banner */}
         {rlsProof && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-4 py-3 text-xs">
+          <div
+            data-testid="rls-proof-banner"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-4 py-3 text-xs"
+          >
             <div className="flex items-center gap-2 text-indigo-200">
               <ShieldCheck className="h-4 w-4 text-emerald-400" />
               <span>
-                PostgreSQL Kernel RLS Active — DB Role:{" "}
+                PostgreSQL Kernel FORCE RLS Active — DB Role:{" "}
                 <code className="rounded bg-slate-950 px-1.5 py-0.5 text-emerald-300">
                   {rlsProof.db_user}
                 </code>{" "}
-                (<code>NOSUPERUSER</code>) • Session <code>app.tenant_role</code>:{" "}
+                (<code>NOSUPERUSER</code>) • JWT <code>app.tenant_role</code>:{" "}
                 <code className="rounded bg-slate-950 px-1.5 py-0.5 text-fuchsia-300">
                   {rlsProof.rls_role}
                 </code>{" "}
-                • Visible Stores: <strong>{stores.length}</strong>
+                • Visible Stores: <strong data-testid="visible-store-count">{stores.length}</strong>
               </span>
             </div>
-            <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-300">
+            <span
+              data-testid="redpanda-status"
+              className="inline-flex items-center gap-1.5 text-[11px] text-slate-300"
+            >
               <Radio className={`h-3.5 w-3.5 ${redpandaUp ? "text-emerald-400" : "text-amber-400"}`} />
               Redpanda Broker: {redpandaUp ? "Connected" : "Fallback Log"}
             </span>
@@ -193,6 +526,7 @@ export default function ChainCoreConsole() {
 
         {banner && (
           <div
+            data-testid="status-banner"
             className={`rounded-xl border px-4 py-3 text-xs font-medium ${
               banner.kind === "ok"
                 ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
@@ -203,36 +537,101 @@ export default function ChainCoreConsole() {
           </div>
         )}
 
-        {/* Navigation Tabs */}
-        <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3 text-xs">
-          {(
-            [
-              ["bom", `BOM Shrinkage & Royalty Preview (${stores.length} Visible Stores)`],
-              ["royalties", `RLS-Scoped Royalty Invoices (${invoices.length})`],
-              ["events", `Redpanda / Kafka Event Stream (${events.length})`],
-            ] as const
-          ).map(([id, label]) => (
+        {/* 4-Tab Bar + CSV Exports */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3 text-xs">
+          <div className="flex flex-wrap gap-2">
             <button
-              key={id}
-              onClick={() => setTab(id)}
-              className={`rounded-lg px-4 py-2 font-semibold transition ${
-                tab === id
+              type="button"
+              data-testid="tab-bom"
+              onClick={() => setTab("bom")}
+              className={`rounded-lg px-3.5 py-2 font-semibold transition ${
+                tab === "bom"
                   ? "bg-fuchsia-600 text-white"
                   : "bg-slate-900 text-slate-300 hover:bg-slate-800"
               }`}
             >
-              {label}
+              BOM Shrinkage &amp; Audit ({stores.length} Stores)
             </button>
-          ))}
+            <button
+              type="button"
+              data-testid="tab-royalties"
+              onClick={() => setTab("royalties")}
+              className={`rounded-lg px-3.5 py-2 font-semibold transition ${
+                tab === "royalties"
+                  ? "bg-fuchsia-600 text-white"
+                  : "bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Royalty Ledger ({invoices.length})
+            </button>
+            <button
+              type="button"
+              data-testid="tab-supply"
+              onClick={() => setTab("supply")}
+              className={`rounded-lg px-3.5 py-2 font-semibold transition ${
+                tab === "supply"
+                  ? "bg-fuchsia-600 text-white"
+                  : "bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Central Kitchen Supply ({supplyOrders.length})
+            </button>
+            <button
+              type="button"
+              data-testid="tab-events"
+              onClick={() => setTab("events")}
+              className={`rounded-lg px-3.5 py-2 font-semibold transition ${
+                tab === "events"
+                  ? "bg-fuchsia-600 text-white"
+                  : "bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Redpanda Event Stream ({events.length})
+            </button>
+          </div>
+
+          <div className="flex gap-2">
+            {selectedStoreId && (
+              <button
+                type="button"
+                data-testid="btn-export-bom-csv"
+                disabled={busy}
+                onClick={() =>
+                  handleExportCsv(
+                    `/v1/stores/${selectedStoreId}/bom-variance/export.csv`,
+                    `chaincore-bom-store-${selectedStoreId}.csv`,
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              >
+                <Download className="h-3.5 w-3.5" />
+                BOM CSV
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="btn-export-royalties-csv"
+              disabled={busy}
+              onClick={() =>
+                handleExportCsv("/v1/royalties/export.csv", "chaincore-royalty-invoices.csv")
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Royalties CSV
+            </button>
+          </div>
         </div>
 
+        {/* TAB 1: BOM Shrinkage, POS Entry & Physical Audit Remediation */}
         {tab === "bom" && (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            {/* Visible Stores (Filtered Strictly by PostgreSQL RLS) */}
             <aside className="space-y-2.5 lg:col-span-4">
               {stores.map((st) => (
                 <button
                   key={st.id}
+                  type="button"
+                  data-testid={`store-card-${st.code}`}
                   onClick={() => setSelectedStoreId(st.id)}
                   className={`w-full rounded-xl border p-4 text-left transition ${
                     selectedStoreId === st.id
@@ -255,23 +654,28 @@ export default function ChainCoreConsole() {
               ))}
             </aside>
 
-            {/* BOM Recipe Explosion & Royalty Settlement Panel */}
             <section className="lg:col-span-8">
               {bom && (
                 <div className="space-y-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
                   <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800 pb-4">
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-xs font-bold text-fuchsia-300">
                           {bom.store.code}
                         </span>
                         {bom.explosion.brandCompliant ? (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                          <span
+                            data-testid="compliance-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300"
+                          >
                             <CheckCircle2 className="h-3 w-3" />
                             BRAND COMPLIANT (Earns 1.5% Rebate)
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[10px] font-bold text-rose-300">
+                          <span
+                            data-testid="compliance-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[10px] font-bold text-rose-300"
+                          >
                             <AlertTriangle className="h-3 w-3" />
                             SHRINKAGE BREACH (Rebate Forfeited)
                           </span>
@@ -279,7 +683,7 @@ export default function ChainCoreConsole() {
                       </div>
                       <h2 className="mt-1 text-lg font-bold text-white">{bom.store.name}</h2>
                       <p className="text-xs text-slate-400">
-                        Period {bom.period} • BOM Explosion Variance Cost:{" "}
+                        Period {bom.period} • BOM Variance Cost:{" "}
                         <strong className="text-amber-300">
                           {fmtVND(bom.explosion.totalVarianceCostVnd)}
                         </strong>{" "}
@@ -287,14 +691,18 @@ export default function ChainCoreConsole() {
                       </p>
                     </div>
 
-                    <button
-                      onClick={handleSettle}
-                      disabled={busy}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
-                    >
-                      <Coins className="h-4 w-4" />
-                      Settle Royalty &amp; Emit Kafka Event
-                    </button>
+                    {canSettle && (
+                      <button
+                        type="button"
+                        data-testid="btn-settle-royalty"
+                        onClick={handleSettle}
+                        disabled={busy}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        <Coins className="h-4 w-4" />
+                        Settle Royalty &amp; Emit Kafka Event
+                      </button>
+                    )}
                   </div>
 
                   {/* BOM Variance Table */}
@@ -391,16 +799,104 @@ export default function ChainCoreConsole() {
                       </div>
                     </div>
                   </div>
+
+                  {/* Operational Controls: POS Sales + Physical Audit Remediation */}
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <form
+                      onSubmit={handleRecordPos}
+                      className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-4"
+                    >
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Record POS Batch Sale (Emits Kafka Event)
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={posMenuId}
+                          onChange={(e) => setPosMenuId(Number(e.target.value))}
+                          className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          {(catalog?.menuItems ?? []).map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.code} — {m.name}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="number"
+                          data-testid="input-pos-qty"
+                          min={1}
+                          max={5000}
+                          value={posQty}
+                          onChange={(e) => setPosQty(Number(e.target.value) || 1)}
+                          className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        />
+                        <button
+                          type="submit"
+                          data-testid="btn-record-pos"
+                          disabled={busy}
+                          className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          Record POS
+                        </button>
+                      </div>
+                    </form>
+
+                    <form
+                      onSubmit={handleSubmitAudit}
+                      className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-4"
+                    >
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        <Wrench className="h-3.5 w-3.5 text-amber-400" />
+                        Physical Stock Audit / Shrinkage Remediation
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          data-testid="select-audit-ingredient"
+                          value={auditIngId}
+                          onChange={(e) => setAuditIngId(Number(e.target.value))}
+                          className="col-span-2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                        >
+                          {(catalog?.ingredients ?? []).map((ing) => (
+                            <option key={ing.id} value={ing.id}>
+                              {ing.code} — {ing.name} ({ing.unit})
+                            </option>
+                          ))}
+                        </select>
+                        <label className="text-[10px] text-slate-400">
+                          Closing Qty
+                          <input
+                            type="number"
+                            data-testid="input-audit-closing"
+                            min={0}
+                            value={auditClosing}
+                            onChange={(e) => setAuditClosing(Number(e.target.value) || 0)}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </label>
+                        <div className="flex items-end">
+                          <button
+                            type="submit"
+                            data-testid="btn-submit-audit"
+                            disabled={busy}
+                            className="w-full rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-500 disabled:opacity-50"
+                          >
+                            Update Audit
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  </div>
                 </div>
               )}
             </section>
           </div>
         )}
 
+        {/* TAB 2: RLS-Scoped Royalty Invoice Ledger */}
         {tab === "royalties" && (
           <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
             <h2 className="text-sm font-bold text-white">
-              Settled Franchise Royalty Invoices (Filtered by PostgreSQL RLS)
+              Settled Franchise Royalty Invoices (Filtered by PostgreSQL FORCE RLS)
             </h2>
             {invoices.length === 0 ? (
               <p className="mt-4 text-xs text-slate-400">
@@ -408,27 +904,36 @@ export default function ChainCoreConsole() {
               </p>
             ) : (
               <div className="mt-4 overflow-x-auto">
-                <table className="w-full text-left text-xs">
+                <table data-testid="royalty-table" className="w-full text-left text-xs">
                   <thead className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
                     <tr>
                       <th className="py-2 pr-3">Invoice</th>
                       <th className="py-2 pr-3">Store</th>
-                      <th className="py-2 pr-3">Net Sales</th>
+                      <th className="py-2 pr-3">Status</th>
                       <th className="py-2 pr-3">Rebate</th>
                       <th className="py-2 pr-3">Total Due</th>
-                      <th className="py-2">Compliance</th>
+                      <th className="py-2">Lifecycle Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {invoices.map((inv) => (
-                      <tr key={inv.id}>
+                      <tr key={inv.id} data-testid={`invoice-row-${inv.store_code}`}>
                         <td className="py-2.5 pr-3 font-mono font-bold text-fuchsia-300">
                           {inv.invoice_code}
                         </td>
                         <td className="py-2.5 pr-3">
                           {inv.store_code} — {inv.store_name}
                         </td>
-                        <td className="py-2.5 pr-3 font-mono">{fmtVND(inv.net_sales_vnd)}</td>
+                        <td className="py-2.5 pr-3">
+                          <span
+                            data-testid={`invoice-status-${inv.store_code}`}
+                            className={`rounded border px-2 py-0.5 text-[10px] font-bold ${invoiceStatusBadgeClass(
+                              inv.status,
+                            )}`}
+                          >
+                            {inv.status}
+                          </span>
+                        </td>
                         <td className="py-2.5 pr-3 font-mono text-emerald-400">
                           -{fmtVND(inv.compliance_rebate_vnd)}
                         </td>
@@ -436,11 +941,41 @@ export default function ChainCoreConsole() {
                           {fmtVND(inv.total_due_vnd)}
                         </td>
                         <td className="py-2.5">
-                          {inv.brand_compliant ? (
-                            <span className="text-emerald-400">Compliant ({inv.max_shrinkage_pct}%)</span>
-                          ) : (
-                            <span className="text-rose-400">Breach ({inv.max_shrinkage_pct}%)</span>
-                          )}
+                          <div className="flex flex-wrap gap-1.5">
+                            {canSettle && (inv.status === "ISSUED" || inv.status === "DISPUTED") && (
+                              <button
+                                type="button"
+                                data-testid={`btn-pay-invoice-${inv.store_code}`}
+                                disabled={busy}
+                                onClick={() => handlePayInvoice(inv.id)}
+                                className="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+                              >
+                                Mark Paid
+                              </button>
+                            )}
+                            {inv.status === "ISSUED" && (
+                              <button
+                                type="button"
+                                data-testid={`btn-dispute-invoice-${inv.store_code}`}
+                                disabled={busy}
+                                onClick={() => handleDisputeInvoice(inv.id)}
+                                className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                              >
+                                Dispute
+                              </button>
+                            )}
+                            {isHq && inv.status !== "PAID" && inv.status !== "VOIDED" && (
+                              <button
+                                type="button"
+                                data-testid={`btn-void-invoice-${inv.store_code}`}
+                                disabled={busy}
+                                onClick={() => handleVoidInvoice(inv.id)}
+                                className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[10px] font-bold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                              >
+                                Void
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -451,32 +986,182 @@ export default function ChainCoreConsole() {
           </div>
         )}
 
-        {tab === "events" && (
-          <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-            <h2 className="text-sm font-bold text-white">
-              Live Redpanda (Kafka) Consumed Domain Events
-            </h2>
-            {events.map((ev) => (
-              <div
-                key={ev.id}
-                className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="rounded bg-fuchsia-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-fuchsia-300">
-                      {ev.topic}
-                    </span>
-                    <span className="font-mono text-[11px] text-slate-300">key: {ev.event_key}</span>
-                  </div>
-                  <span className="font-mono text-[10px] text-emerald-400">
-                    via {ev.transport} • {new Date(ev.consumed_at).toLocaleTimeString()}
-                  </span>
-                </div>
-                <pre className="mt-2 overflow-x-auto font-mono text-[11px] text-slate-400">
-                  {JSON.stringify(ev.payload_json)}
-                </pre>
+        {/* TAB 3: Central Kitchen Supply Orders */}
+        {tab === "supply" && (
+          <div className="space-y-5">
+            <form
+              onSubmit={handleCreateSupply}
+              className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5"
+            >
+              <h2 className="flex items-center gap-2 text-sm font-bold text-white">
+                <Truck className="h-4 w-4 text-fuchsia-400" />
+                Request Central Kitchen Raw-Material Replenishment
+              </h2>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4">
+                <select
+                  data-testid="select-supply-store"
+                  value={supplyStoreId}
+                  onChange={(e) => setSupplyStoreId(Number(e.target.value))}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                >
+                  {stores.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.code} — {s.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  data-testid="select-supply-ingredient"
+                  value={supplyIngId}
+                  onChange={(e) => setSupplyIngId(Number(e.target.value))}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                >
+                  {(catalog?.ingredients ?? []).map((ing) => (
+                    <option key={ing.id} value={ing.id}>
+                      {ing.code} — {ing.name} ({fmtVND(ing.unit_cost_vnd)}/{ing.unit})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  data-testid="input-supply-qty"
+                  min={100}
+                  step={100}
+                  value={supplyQty}
+                  onChange={(e) => setSupplyQty(Number(e.target.value) || 100)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                />
+                <button
+                  type="submit"
+                  data-testid="btn-create-supply"
+                  disabled={busy}
+                  className="rounded-lg bg-fuchsia-600 px-4 py-2 text-xs font-bold text-white hover:bg-fuchsia-500 disabled:opacity-50"
+                >
+                  Create Supply Order
+                </button>
               </div>
-            ))}
+              <input
+                type="text"
+                value={supplyNotes}
+                onChange={(e) => setSupplyNotes(e.target.value)}
+                placeholder="Order notes"
+                className="mt-2.5 w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs text-slate-300"
+              />
+            </form>
+
+            <div data-testid="supply-orders-list" className="space-y-3">
+              {supplyOrders.map((ord) => (
+                <div
+                  key={ord.id}
+                  data-testid={`supply-card-${ord.order_code}`}
+                  className="rounded-xl border border-slate-800 bg-slate-900/60 p-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-bold text-fuchsia-300">
+                          {ord.order_code}
+                        </span>
+                        <span
+                          data-testid={`supply-status-${ord.order_code}`}
+                          className={`rounded border px-2 py-0.5 text-[10px] font-bold ${supplyStatusBadgeClass(
+                            ord.status,
+                          )}`}
+                        >
+                          {ord.status}
+                        </span>
+                        <span className="text-xs font-semibold text-white">
+                          {ord.store_code} — {ord.store_name}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-400">
+                        Total: <strong>{fmtVND(ord.total_cost_vnd)}</strong> • Requested by{" "}
+                        {ord.created_by}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      {isHq && ord.status === "PENDING" && (
+                        <button
+                          type="button"
+                          data-testid={`btn-dispatch-supply-${ord.order_code}`}
+                          disabled={busy}
+                          onClick={() => handleDispatchSupply(ord.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-sky-500 disabled:opacity-50"
+                        >
+                          <Truck className="h-3.5 w-3.5" />
+                          Dispatch (HQ)
+                        </button>
+                      )}
+                      {ord.status === "DISPATCHED" && (
+                        <button
+                          type="button"
+                          data-testid={`btn-deliver-supply-${ord.order_code}`}
+                          disabled={busy}
+                          onClick={() => handleDeliverSupply(ord.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+                        >
+                          <PackageCheck className="h-3.5 w-3.5" />
+                          Confirm Delivery (+Received Qty)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-800 pt-2.5 text-[11px]">
+                    {ord.items.map((it) => (
+                      <span
+                        key={it.id}
+                        className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-slate-300"
+                      >
+                        <strong className="font-mono text-fuchsia-300">{it.ingredient_code}</strong>{" "}
+                        × {it.qty_ordered.toLocaleString()} {it.unit} ({fmtVND(it.subtotal_vnd)})
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: Tenant-Scoped Live Redpanda/Kafka Event Stream */}
+        {tab === "events" && (
+          <div
+            data-testid="events-stream-list"
+            className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/60 p-5"
+          >
+            <h2 className="text-sm font-bold text-white">
+              Tenant-Scoped Redpanda (Kafka) Consumed Domain Events (FORCE RLS Isolated)
+            </h2>
+            {events.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                No events recorded for your tenant scope yet.
+              </p>
+            ) : (
+              events.map((ev) => (
+                <div
+                  key={ev.id}
+                  className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="rounded bg-fuchsia-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-fuchsia-300">
+                        {ev.topic}
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-300">
+                        key: {ev.event_key}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[10px] text-emerald-400">
+                      via {ev.transport} • {new Date(ev.consumed_at).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  <pre className="mt-2 overflow-x-auto font-mono text-[11px] text-slate-400">
+                    {JSON.stringify(ev.payload_json)}
+                  </pre>
+                </div>
+              ))
+            )}
           </div>
         )}
       </main>

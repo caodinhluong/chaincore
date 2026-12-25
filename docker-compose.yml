@@ -54,9 +54,16 @@ services:
       ADMIN_DATABASE_URL: postgresql://${POSTGRES_USER:-chaincore}:${POSTGRES_PASSWORD:-chaincore_dev}@postgres:5432/${POSTGRES_DB:-chaincore}
       APP_DATABASE_URL: postgresql://chaincore_app:chaincore_rls_pass@postgres:5432/${POSTGRES_DB:-chaincore}
       KAFKA_BROKERS: redpanda:9092
+      KAFKAJS_NO_PARTITIONER_WARNING: "1"
+      JWT_SECRET: ${JWT_SECRET:-chaincore-v2-dev-jwt-secret-change-in-prod}
       AUTO_SEED: ${AUTO_SEED:-true}
     ports:
       - "${API_PORT:-8087}:8087"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8087/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
 
   web:
     build:
@@ -66,7 +73,8 @@ services:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8087}
     container_name: chaincore-web
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     ports:
       - "${WEB_PORT:-3003}:3000"
 
