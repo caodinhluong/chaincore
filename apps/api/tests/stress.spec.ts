@@ -1,9 +1,8 @@
-import type { INestApplication } from '@nestjs/common';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Api, ENDED, login, OPEN, startApp } from './support';
 
 describe('Layer 4: ChainCore v2.0 High-Concurrency Race & Pooled-RLS Isolation Stress Suite', () => {
-  let app: INestApplication;
+  let ctx: Awaited<ReturnType<typeof startApp>>;
   let api: Api;
   let hqToken: string;
   let partner1Token: string;
@@ -12,7 +11,8 @@ describe('Layer 4: ChainCore v2.0 High-Concurrency Race & Pooled-RLS Isolation S
   let store3Token: string;
 
   beforeAll(async () => {
-    ({ app, api } = await startApp('stress'));
+    ctx = await startApp('stress');
+    ({ api } = ctx);
     hqToken = await login(api, 'hq');
     partner1Token = await login(api, 'partner1');
     partner2Token = await login(api, 'partner2');
@@ -21,7 +21,7 @@ describe('Layer 4: ChainCore v2.0 High-Concurrency Race & Pooled-RLS Isolation S
   }, 60_000);
 
   afterAll(async () => {
-    await app?.close();
+    await ctx?.stop();
   }, 30_000);
 
   it('1. 10-way concurrent royalty settlement storm produces strictly 1 invoice (1×201, 9×409)', async () => {

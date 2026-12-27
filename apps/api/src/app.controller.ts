@@ -22,7 +22,7 @@ import {
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import type { PoolClient } from 'pg';
-import { RlsDbService, TenantContext, SETTLED_EARLY_SQL } from './db/rls.service';
+import { RlsDbService, SETTLED_EARLY_SQL, SYSTEM, TenantContext } from './db/rls.service';
 import {
   AuthClaims,
   NO_USER_HASH,
@@ -81,6 +81,13 @@ export class AppController {
       partnerId: claims.partnerId,
       storeId: claims.storeId,
     };
+  }
+
+  /** A change together with its events: both are saved or neither. Redpanda gets the events afterwards. */
+  private async change<T>(claims: AuthClaims, work: (client: PoolClient) => Promise<T>): Promise<T> {
+    const result = await this.db.withTenant(this.toTenant(claims), work);
+    this.kafka.wake();
+    return result;
   }
 
   /** The store as the tenant sees it. Its partner always comes from here, never from the request. */
@@ -177,28 +184,27 @@ export class AppController {
 
   @Get('/health')
   async health() {
-    const rlsRes = await this.db.adminPool.query(
-      `SELECT COUNT(*)::int AS cnt FROM pg_policies
-       WHERE schemaname = 'public'
-         AND tablename IN ('partners','stores','pos_sales','inventory_audits','royalty_invoices','supply_orders','stream_events_log')`,
+    const { rows } = await this.db.withTenant(SYSTEM, (c) =>
+      c.query(`
+        SELECT r.rolname, r.rolsuper, r.rolbypassrls,
+          (SELECT COUNT(*) FROM pg_class
+           WHERE relnamespace = 'public'::regnamespace AND relrowsecurity AND relforcerowsecurity)::int AS protected,
+          (SELECT COUNT(*) FROM stores)::int AS stores,
+          (SELECT COUNT(*) FROM event_outbox)::int AS pending
+        FROM pg_roles r WHERE r.rolname = current_user
+      `),
     );
-    const roleRes = await this.db.adminPool.query(
-      `SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'chaincore_app'`,
-    );
-    const storesCnt = await this.db.withTenant({ role: 'HQ', partnerId: null, storeId: null }, (c) =>
-      c.query('SELECT COUNT(*)::int AS cnt FROM stores'),
-    );
-    const roleMeta = roleRes.rows[0] || { rolname: 'chaincore_app', rolsuper: false, rolbypassrls: false };
     return {
       status: 'ok',
       version: '2.0.0',
       database: 'connected',
-      rlsPoliciesActive: rlsRes.rows[0].cnt,
-      appRole: roleMeta.rolname,
-      appRoleIsSuperuser: Boolean(roleMeta.rolsuper),
-      appRoleBypassRls: Boolean(roleMeta.rolbypassrls),
+      rlsProtectedTables: rows[0].protected,
+      appRole: rows[0].rolname,
+      appRoleIsSuperuser: rows[0].rolsuper,
+      appRoleBypassRls: rows[0].rolbypassrls,
       redpandaConnected: this.kafka.connected,
-      storesCount: storesCnt.rows[0].cnt,
+      eventsPending: rows[0].pending,
+      storesCount: rows[0].stores,
     };
   }
 
@@ -220,10 +226,7 @@ export class AppController {
       throw new HttpException(`Too many sign-in attempts, please wait ${wait} seconds`, 429);
     }
 
-    const res = await this.db.adminPool.query(
-      `SELECT id, email, display_name, password_hash, role, partner_id, store_id FROM users WHERE LOWER(email) = $1`,
-      [email],
-    );
+    const res = await this.db.appPool.query(`SELECT * FROM auth_find_user($1)`, [email]);
     const u = res.rows[0];
     const valid = await verifyPassword(password, u?.password_hash ?? NO_USER_HASH);
     if (!u || !valid) {
@@ -231,10 +234,10 @@ export class AppController {
     }
     this.loginThrottle.clear(accountKey);
     if (needsRehash(u.password_hash)) {
-      await this.db.adminPool.query(`UPDATE users SET password_hash = $2 WHERE id = $1 AND password_hash = $3`, [
+      await this.db.appPool.query(`SELECT auth_upgrade_hash($1, $2, $3)`, [
         u.id,
-        await hashPassword(password),
         u.password_hash,
+        await hashPassword(password),
       ]);
     }
 
@@ -395,7 +398,7 @@ export class AppController {
     if (!Number.isInteger(promo)) throw new BadRequestException('promoDiscountVnd must be a whole number');
     const periodYm = periodUpToNow(body.periodYm);
 
-    const inserted = await this.db.withTenant(this.toTenant(claims), async (client) => {
+    const sale = await this.change(claims, async (client) => {
       const store = await this.requireStore(client, storeId);
       await this.requireOpenPeriod(client, storeId, periodYm);
       const menu = await client.query(`SELECT retail_price_vnd FROM menu_items WHERE id = $1`, [menuItemId]);
@@ -408,25 +411,20 @@ export class AppController {
          RETURNING *`,
         [store.partnerId, storeId, periodYm, menuItemId, qtySold, Number(menu.rows[0].retail_price_vnd) * qtySold, promo],
       );
-      return res.rows[0];
-    });
-
-    const scope = { partnerId: Number(inserted.partner_id), storeId };
-    const transport = await this.kafka.publish(
-      'chaincore.pos.recorded',
-      `store-${storeId}`,
-      {
+      const inserted = res.rows[0];
+      await this.kafka.enqueue(client, 'chaincore.pos.recorded', `store-${storeId}`, {
         saleId: inserted.id,
-        ...scope,
+        partnerId: store.partnerId,
+        storeId,
         menuItemId,
         qtySold,
         grossVnd: Number(inserted.gross_vnd),
         actor: claims.email,
-      },
-      scope,
-    );
+      });
+      return inserted;
+    });
 
-    return { sale: inserted, eventTransport: transport };
+    return { sale };
   }
 
   @Put('/v1/stores/:storeId/inventory-audits')
@@ -443,7 +441,7 @@ export class AppController {
     const closing = quantity(body, 'closingQty');
     const periodYm = periodUpToNow(body.periodYm);
 
-    const { audit, analysis } = await this.db.withTenant(this.toTenant(claims), async (client) => {
+    return this.change(claims, async (client) => {
       const store = await this.requireStore(client, storeId);
       await this.requireOpenPeriod(client, storeId, periodYm);
       const auditRes = await client.query(
@@ -456,28 +454,26 @@ export class AppController {
          RETURNING *`,
         [store.partnerId, storeId, periodYm, ingredientId, opening, closing],
       );
-      return { audit: auditRes.rows[0], analysis: await this.computeStoreAnalysis(client, storeId, periodYm) };
+      const analysis = await this.computeStoreAnalysis(client, storeId, periodYm);
+      const { brandCompliant, maxShrinkagePct, shrinkageAlertsCount } = analysis.explosion;
+      const scope = { partnerId: store.partnerId, storeId, storeCode: store.code };
+      await this.kafka.enqueue(client, 'chaincore.audit.updated', `store-${storeId}`, {
+        ...scope,
+        ingredientId,
+        brandCompliant,
+        maxShrinkagePct,
+        actor: claims.email,
+      });
+      if (shrinkageAlertsCount > 0) {
+        await this.kafka.enqueue(client, 'chaincore.shrinkage.alert', `store-${storeId}`, {
+          ...scope,
+          period: periodYm,
+          maxShrinkagePct,
+          alertsCount: shrinkageAlertsCount,
+        });
+      }
+      return { audit: auditRes.rows[0], analysis };
     });
-
-    const { brandCompliant, maxShrinkagePct, shrinkageAlertsCount } = analysis.explosion;
-    const scope = { partnerId: Number(audit.partner_id), storeId };
-    const storeCode = analysis.store.code;
-    const transport = await this.kafka.publish(
-      'chaincore.audit.updated',
-      `store-${storeId}`,
-      { ...scope, storeCode, ingredientId, brandCompliant, maxShrinkagePct, actor: claims.email },
-      scope,
-    );
-    if (shrinkageAlertsCount > 0) {
-      await this.kafka.publish(
-        'chaincore.shrinkage.alert',
-        `store-${storeId}`,
-        { ...scope, storeCode, period: periodYm, maxShrinkagePct, alertsCount: shrinkageAlertsCount },
-        scope,
-      );
-    }
-
-    return { audit, analysis, eventTransport: transport };
   }
 
   @Post('/v1/stores/:storeId/royalties/settle')
@@ -490,85 +486,71 @@ export class AppController {
     if (!canSettleRoyalty(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ or Regional Partner can settle monthly royalties');
     }
-    const tenant = this.toTenant(claims);
     const period = periodUpToNow(rawPeriod);
     if (rawPeriod === undefined || period === currentPeriod()) {
       throw new BadRequestException('Only a month that has ended can be settled, for example ?period=2026-11');
     }
 
-    const { invoice, storeCode, partnerId, brandCompliant, totalDueVnd } =
-      await this.db.withTenant(tenant, async (client) => {
-        // Serialize concurrent settle requests for the same store atomically
-        await client.query(`SELECT pg_advisory_xact_lock($1)`, [storeLockKey(storeId)]);
+    const invoice = await this.change(claims, async (client) => {
+      // Serialize concurrent settle requests for the same store atomically
+      await client.query(`SELECT pg_advisory_xact_lock($1)`, [storeLockKey(storeId)]);
 
-        const analysis = await this.computeStoreAnalysis(client, storeId, period);
-        const existing = await client.query(
-          `SELECT id, invoice_code FROM royalty_invoices
-           WHERE store_id = $1 AND period_ym = $2 AND status <> 'VOIDED'`,
-          [storeId, period],
+      const analysis = await this.computeStoreAnalysis(client, storeId, period);
+      const existing = await client.query(
+        `SELECT id, invoice_code FROM royalty_invoices
+         WHERE store_id = $1 AND period_ym = $2 AND status <> 'VOIDED'`,
+        [storeId, period],
+      );
+      if (existing.rows.length > 0) {
+        throw new ConflictException(
+          `Active royalty invoice ${existing.rows[0].invoice_code} already exists for store ${analysis.store.code} (${period})`,
         );
-        if (existing.rows.length > 0) {
-          throw new ConflictException(
-            `Active royalty invoice ${existing.rows[0].invoice_code} already exists for store ${analysis.store.code} (${period})`,
-          );
-        }
+      }
 
-        const seqRes = await client.query(`SELECT nextval('royalty_invoice_seq') AS seq`);
-        const code = `ROY-${analysis.store.code}-${period}-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
-        const r = analysis.royaltyPreview;
+      const seqRes = await client.query(`SELECT nextval('royalty_invoice_seq') AS seq`);
+      const code = `ROY-${analysis.store.code}-${period}-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
+      const r = analysis.royaltyPreview;
 
-        const res = await client.query(
-          `INSERT INTO royalty_invoices (
-            invoice_code, partner_id, store_id, period_ym, status, settled_by,
-            gross_sales_vnd, approved_promo_vnd, net_sales_vnd,
-            royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd,
-            brand_compliant, max_shrinkage_pct
-          )
-          VALUES ($1,$2,$3,$4,'ISSUED',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-          RETURNING *`,
-          [
-            code,
-            Number(analysis.store.partner_id),
-            storeId,
-            period,
-            claims.email,
-            r.grossSalesVnd,
-            r.approvedPromoVnd,
-            r.netSalesVnd,
-            r.royaltyFeeVnd,
-            r.marketingFundVnd,
-            r.complianceRebateVnd,
-            r.totalDueVnd,
-            analysis.explosion.brandCompliant,
-            analysis.explosion.maxShrinkagePct,
-          ],
-        );
-        return {
-          invoice: res.rows[0],
-          storeCode: analysis.store.code as string,
-          partnerId: Number(analysis.store.partner_id),
-          brandCompliant: analysis.explosion.brandCompliant,
-          totalDueVnd: r.totalDueVnd,
-        };
-      });
-
-    const transport = await this.kafka.publish(
-      'chaincore.royalty.settled',
-      invoice.invoice_code,
-      {
+      const res = await client.query(
+        `INSERT INTO royalty_invoices (
+          invoice_code, partner_id, store_id, period_ym, status, settled_by,
+          gross_sales_vnd, approved_promo_vnd, net_sales_vnd,
+          royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd,
+          brand_compliant, max_shrinkage_pct
+        )
+        VALUES ($1,$2,$3,$4,'ISSUED',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        RETURNING *`,
+        [
+          code,
+          Number(analysis.store.partner_id),
+          storeId,
+          period,
+          claims.email,
+          r.grossSalesVnd,
+          r.approvedPromoVnd,
+          r.netSalesVnd,
+          r.royaltyFeeVnd,
+          r.marketingFundVnd,
+          r.complianceRebateVnd,
+          r.totalDueVnd,
+          analysis.explosion.brandCompliant,
+          analysis.explosion.maxShrinkagePct,
+        ],
+      );
+      await this.kafka.enqueue(client, 'chaincore.royalty.settled', code, {
         action: 'ISSUED',
-        invoiceCode: invoice.invoice_code,
-        partnerId,
+        invoiceCode: code,
+        partnerId: Number(analysis.store.partner_id),
         storeId,
-        storeCode,
-        totalDueVnd,
-        brandCompliant,
+        storeCode: analysis.store.code,
+        totalDueVnd: r.totalDueVnd,
+        brandCompliant: analysis.explosion.brandCompliant,
         actor: claims.email,
-      },
-      { partnerId, storeId },
-    );
+      });
+      return res.rows[0];
+    });
 
-    return { invoice, eventTransport: transport };
+    return { invoice };
   }
 
   @Get('/v1/royalties')
@@ -619,9 +601,8 @@ export class AppController {
     if (!isHqRole(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ can confirm that a royalty invoice has been paid');
     }
-    const tenant = this.toTenant(claims);
 
-    const updated = await this.db.withTenant(tenant, async (client) => {
+    const invoice = await this.change(claims, async (client) => {
       const lockRes = await client.query(
         `SELECT * FROM royalty_invoices WHERE id = $1 FOR UPDATE`,
         [id],
@@ -638,24 +619,18 @@ export class AppController {
          WHERE id = $1 RETURNING *`,
         [id],
       );
+      await this.kafka.enqueue(client, 'chaincore.royalty.settled', inv.invoice_code, {
+        action: 'PAID',
+        invoiceCode: inv.invoice_code,
+        partnerId: Number(inv.partner_id),
+        storeId: Number(inv.store_id),
+        totalDueVnd: Number(inv.total_due_vnd),
+        actor: claims.email,
+      });
       return res.rows[0];
     });
 
-    const transport = await this.kafka.publish(
-      'chaincore.royalty.settled',
-      updated.invoice_code,
-      {
-        action: 'PAID',
-        invoiceCode: updated.invoice_code,
-        partnerId: Number(updated.partner_id),
-        storeId: Number(updated.store_id),
-        totalDueVnd: Number(updated.total_due_vnd),
-        actor: claims.email,
-      },
-      { partnerId: Number(updated.partner_id), storeId: Number(updated.store_id) },
-    );
-
-    return { invoice: updated, eventTransport: transport };
+    return { invoice };
   }
 
   @Post('/v1/royalties/:id/dispute')
@@ -668,7 +643,7 @@ export class AppController {
     const claims = this.requireAuth(headers);
     const reason = text(readBody(rawBody, ['reason']), 'reason', 3, 500);
 
-    const updated = await this.db.withTenant(this.toTenant(claims), async (client) => {
+    const invoice = await this.change(claims, async (client) => {
       const lockRes = await client.query(
         `SELECT * FROM royalty_invoices WHERE id = $1 FOR UPDATE`,
         [id],
@@ -685,10 +660,17 @@ export class AppController {
          WHERE id = $1 RETURNING *`,
         [id, reason],
       );
+      await this.kafka.enqueue(client, 'chaincore.royalty.settled', inv.invoice_code, {
+        action: 'DISPUTED',
+        invoiceCode: inv.invoice_code,
+        partnerId: Number(inv.partner_id),
+        storeId: Number(inv.store_id),
+        actor: claims.email,
+      });
       return res.rows[0];
     });
 
-    return { invoice: updated };
+    return { invoice };
   }
 
   @Post('/v1/royalties/:id/void')
@@ -702,7 +684,7 @@ export class AppController {
       throw new ForbiddenException('Only Franchisor HQ can void royalty invoices');
     }
 
-    const updated = await this.db.withTenant(this.toTenant(claims), async (client) => {
+    const invoice = await this.change(claims, async (client) => {
       const lockRes = await client.query(
         `SELECT *, ${SETTLED_EARLY_SQL} AS settled_early FROM royalty_invoices WHERE id = $1 FOR UPDATE`,
         [id],
@@ -719,19 +701,18 @@ export class AppController {
         `UPDATE royalty_invoices SET status = 'VOIDED' WHERE id = $1 RETURNING *`,
         [id],
       );
+      // The month is open again, which every console showing it has to learn.
+      await this.kafka.enqueue(client, 'chaincore.royalty.settled', inv.invoice_code, {
+        action: 'VOIDED',
+        invoiceCode: inv.invoice_code,
+        partnerId: Number(inv.partner_id),
+        storeId: Number(inv.store_id),
+        actor: claims.email,
+      });
       return res.rows[0];
     });
 
-    // The month is open again, which every console showing it has to learn.
-    const scope = { partnerId: Number(updated.partner_id), storeId: Number(updated.store_id) };
-    const transport = await this.kafka.publish(
-      'chaincore.royalty.settled',
-      updated.invoice_code,
-      { action: 'VOIDED', invoiceCode: updated.invoice_code, ...scope, actor: claims.email },
-      scope,
-    );
-
-    return { invoice: updated, eventTransport: transport };
+    return { invoice };
   }
 
   @Get('/v1/supply-orders')
@@ -782,7 +763,6 @@ export class AppController {
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
     const body = readBody(rawBody, ['storeId', 'periodYm', 'notes', 'items']);
     const storeId = positiveInt(body, 'storeId');
     const notes = text(body, 'notes', 0, 500);
@@ -814,7 +794,7 @@ export class AppController {
       throw new BadRequestException(err instanceof Error ? err.message : 'Invalid supply order');
     }
 
-    const created = await this.db.withTenant(tenant, async (client) => {
+    const order = await this.change(claims, async (client) => {
       const store = await this.requireStore(client, storeId);
       const seqRes = await client.query(`SELECT nextval('supply_order_seq') AS seq`);
       const orderCode = `SUP-${periodYm.slice(0, 4)}-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
@@ -824,18 +804,26 @@ export class AppController {
          RETURNING *`,
         [orderCode, store.partnerId, storeId, periodYm, calculated.totalCostVnd, notes || null, claims.email],
       );
-      const order = orderRes.rows[0];
+      const created = orderRes.rows[0];
       for (const line of calculated.lines) {
         await client.query(
           `INSERT INTO supply_order_items (supply_order_id, ingredient_id, qty_ordered, unit_cost_vnd, subtotal_vnd)
            VALUES ($1, $2, $3, $4, $5)`,
-          [order.id, line.ingredientId, line.qtyOrdered, line.unitCostVnd, line.subtotalVnd],
+          [created.id, line.ingredientId, line.qtyOrdered, line.unitCostVnd, line.subtotalVnd],
         );
       }
-      return { ...order, items: calculated.lines };
+      await this.kafka.enqueue(client, 'chaincore.supply.updated', orderCode, {
+        action: 'CREATED',
+        orderCode,
+        partnerId: store.partnerId,
+        storeId,
+        totalCostVnd: calculated.totalCostVnd,
+        actor: claims.email,
+      });
+      return { ...created, items: calculated.lines };
     });
 
-    return { order: created };
+    return { order };
   }
 
   @Post('/v1/supply-orders/:id/dispatch')
@@ -849,7 +837,7 @@ export class AppController {
       throw new ForbiddenException('Only Franchisor HQ Central Kitchen can dispatch supply orders');
     }
 
-    const updated = await this.db.withTenant(this.toTenant(claims), async (client) => {
+    const order = await this.change(claims, async (client) => {
       const lockRes = await client.query(
         `SELECT * FROM supply_orders WHERE id = $1 FOR UPDATE`,
         [id],
@@ -857,19 +845,26 @@ export class AppController {
       if (lockRes.rows.length === 0) {
         throw new NotFoundException(`Supply order ${id} not found`);
       }
-      const order = lockRes.rows[0];
-      if (!canTransitionSupplyOrder(order.status as SupplyOrderStatus, 'DISPATCHED')) {
-        throw new ConflictException(`Cannot dispatch supply order ${order.order_code} from status ${order.status}`);
+      const current = lockRes.rows[0];
+      if (!canTransitionSupplyOrder(current.status as SupplyOrderStatus, 'DISPATCHED')) {
+        throw new ConflictException(`Cannot dispatch supply order ${current.order_code} from status ${current.status}`);
       }
       const res = await client.query(
         `UPDATE supply_orders SET status = 'DISPATCHED', dispatched_at = NOW()
          WHERE id = $1 RETURNING *`,
         [id],
       );
+      await this.kafka.enqueue(client, 'chaincore.supply.updated', current.order_code, {
+        action: 'DISPATCHED',
+        orderCode: current.order_code,
+        partnerId: Number(current.partner_id),
+        storeId: Number(current.store_id),
+        actor: claims.email,
+      });
       return res.rows[0];
     });
 
-    return { order: updated };
+    return { order };
   }
 
   @Post('/v1/supply-orders/:id/deliver')
@@ -879,9 +874,8 @@ export class AppController {
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
 
-    const { order, creditedLines } = await this.db.withTenant(tenant, async (client) => {
+    return this.change(claims, async (client) => {
       const lockRes = await client.query(
         `SELECT * FROM supply_orders WHERE id = $1 FOR UPDATE`,
         [id],
@@ -929,25 +923,19 @@ export class AppController {
          WHERE id = $1 RETURNING *`,
         [id, period],
       );
-      return { order: updRes.rows[0], creditedLines: itemsRes.rows.length };
-    });
-
-    const transport = await this.kafka.publish(
-      'chaincore.supply.delivered',
-      order.order_code,
-      {
+      const order = updRes.rows[0];
+      const creditedLines = itemsRes.rows.length;
+      await this.kafka.enqueue(client, 'chaincore.supply.delivered', order.order_code, {
         orderCode: order.order_code,
         partnerId: Number(order.partner_id),
-        storeId: Number(order.store_id),
-        periodYm: order.period_ym,
+        storeId,
+        periodYm: period,
         totalCostVnd: Number(order.total_cost_vnd),
         creditedLines,
         actor: claims.email,
-      },
-      { partnerId: Number(order.partner_id), storeId: Number(order.store_id) },
-    );
-
-    return { order, creditedLines, eventTransport: transport };
+      });
+      return { order, creditedLines };
+    });
   }
 
   @Get('/v1/events')

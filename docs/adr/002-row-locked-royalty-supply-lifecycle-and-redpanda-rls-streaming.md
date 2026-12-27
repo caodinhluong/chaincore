@@ -26,6 +26,10 @@ Franchise billing and raw-material replenishment have strict financial invariant
 - While a month has an active invoice, sales and counts for it are refused. They take `pg_advisory_xact_lock_shared` on the key that the settlement locks exclusively. HQ reopens the month by voiding the invoice. A paid invoice is final, except one that an earlier release made before its month was over.
 - `inventory_audits.received_qty` is written by deliveries only, into the month in which the delivery is confirmed. Crediting the month of the order would put goods behind a closing count that was already made.
 
+## Superseded in Part
+
+[ADR-003](003-separate-migrations-least-privilege-and-outbox.md) replaces the way events are sent and reach the live streams.
+
 ## Consequences
 
 - Verified under 10-way concurrent royalty settlement, 10-way invoice payment, and 10-way supply delivery storms (`tests/stress.spec.ts`) with zero duplicate invoices, zero double payments, and exact single-credit stock accounting.

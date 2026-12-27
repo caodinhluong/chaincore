@@ -259,7 +259,7 @@ export default function ChainCoreConsole() {
       });
       setBanner({
         kind: "ok",
-        text: `Recorded ${posQty} POS unit(s) for store #${selectedStoreId} in ${period} (emitted via ${res.eventTransport}).`,
+        text: `Recorded ${posQty} POS unit(s) for store #${selectedStoreId} in ${period}.`,
       });
       await refreshAll();
       const refreshedBom = await fetchBomVariance(selectedStoreId, period);
@@ -291,7 +291,7 @@ export default function ChainCoreConsole() {
             res.analysis.explosion.brandCompliant,
             res.analysis.explosion.rows.map((r) => r.status),
           )
-        }) via ${res.eventTransport}.`,
+        }).`,
       });
       await refreshAll();
     } catch (err) {
@@ -309,7 +309,7 @@ export default function ChainCoreConsole() {
       const res = await settleStoreRoyalty(selectedStoreId, period);
       setBanner({
         kind: "ok",
-        text: `Settled ${res.invoice.invoice_code} (${fmtVND(res.invoice.total_due_vnd)}) via ${res.eventTransport}!`,
+        text: `Settled ${res.invoice.invoice_code} (${fmtVND(res.invoice.total_due_vnd)})!`,
       });
       await refreshAll();
       setTab("royalties");
@@ -327,7 +327,7 @@ export default function ChainCoreConsole() {
       const res = await payRoyaltyInvoice(id);
       setBanner({
         kind: "ok",
-        text: `Marked ${res.invoice.invoice_code} PAID (${res.eventTransport}).`,
+        text: `Marked ${res.invoice.invoice_code} PAID.`,
       });
       await refreshAll();
     } catch (e) {
@@ -408,7 +408,7 @@ export default function ChainCoreConsole() {
       const res = await deliverSupplyOrder(id);
       setBanner({
         kind: "ok",
-        text: `Delivered ${res.order.order_code} — atomically credited received_qty (${res.eventTransport})!`,
+        text: `Delivered ${res.order.order_code} — atomically credited received_qty!`,
       });
       await refreshAll();
       if (selectedStoreId) {
@@ -537,7 +537,7 @@ export default function ChainCoreConsole() {
               className="inline-flex items-center gap-1.5 text-[11px] text-slate-300"
             >
               <Radio className={`h-3.5 w-3.5 ${redpandaUp ? "text-emerald-400" : "text-amber-400"}`} />
-              Redpanda Broker: {redpandaUp ? "Connected" : "Fallback Log"}
+              Redpanda Broker: {redpandaUp ? "Connected" : "Unavailable, events wait"}
             </span>
           </div>
         )}

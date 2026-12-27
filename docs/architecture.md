@@ -4,13 +4,19 @@
 
 Relying purely on application-level `WHERE store_id = $1` filters is fragile: a single missed predicate in a reporting endpoint leaks rival franchisees' revenue. ChainCore enforces tenant boundaries inside the PostgreSQL query planner itself:
 
-1. **Role Separation**: Schema migrations run as `chaincore` (owner), while every API request executes under `chaincore_app` (`NOSUPERUSER`). Because superusers bypass RLS by default, connecting runtime pools exclusively as `chaincore_app` guarantees RLS can never be skipped.
+1. **Role Separation**: The `migrate` step runs as `chaincore` (owner) and exits. The API has one connection string, for `chaincore_app` (`NOSUPERUSER`), and refuses to start with a role that is a superuser, may bypass RLS or owns the tables.
 2. **Transaction-Scoped Context**: `RlsDbService.withTenant` wraps every query in `BEGIN ... COMMIT` and binds session settings with `is_local = true` (`set_config('app.tenant_role', ..., true)`), preventing cross-request state bleeding across pooled connections!
 3. **Read (`USING`) & Write (`WITH CHECK`) Enforcement**: A row outside the tenant raises PostgreSQL `SQLSTATE 42501`.
 4. **One Owner per Store**: A policy sees only its own columns, so on its own it would let a partner write `(own partner_id, rival store_id)`. Composite foreign keys `(store_id, partner_id) → stores (id, partner_id)` on `pos_sales`, `inventory_audits`, `royalty_invoices` and `supply_orders` make that pair impossible (`23503`).
 5. **The API Never Takes a Partner From the Request**: `requireStore` reads the store through RLS and uses its owner. A hidden store answers `404`, like one that does not exist.
 
-Sign-in, `/health`, the event log and the schema set-up still use the owner connection, outside RLS.
+6. **Few Rights**: Grants are per table and column. The API can move an invoice to another status but not change its amounts, and it can delete nothing but sent outbox rows. `users` is out of reach: sign-in uses two `SECURITY DEFINER` functions, `auth_find_user` (one account by email) and `auth_upgrade_hash`.
+
+RLS trusts `app.tenant_role`, which the API sets from the verified token. It protects against a forgotten filter, not against somebody who can run SQL as `chaincore_app`: they can call themselves HQ.
+
+### Migrations
+
+`apps/api/migrations/*.sql` run in name order, each in one transaction, under one advisory lock, and are recorded with a checksum in `schema_migrations`. A changed file is an error. `0001` and `0002` also accept a database that an earlier release created by itself. The API checks at start that every migration it knows is there.
 
 ## 2. BOM Explosion & Shrinkage Formula
 
@@ -33,12 +39,20 @@ A period is a month `YYYY-MM` in Asia/Ho_Chi_Minh. The active (not `VOIDED`) inv
 
 Earlier releases could settle a month that was still running. HQ may void such an invoice even when it is paid; otherwise a paid invoice is final.
 
-## 3. Redpanda Event Topics
+## 3. Events
+
+1. The transaction of a change also inserts its event into `event_outbox`. Both exist or neither.
+2. After the commit, and every 2 seconds, a relay sends waiting events in order and deletes them once the broker has confirmed. An advisory lock lets one instance work at a time.
+3. The consumer writes to `stream_events_log`. A copy (lost confirmation, restart) has a known `event_id` and is dropped. If the database fails, Kafka delivers again; a message that can never be stored is logged and skipped.
+4. The insert sends `NOTIFY chaincore_events`. Every API instance listens, and passes the event to its own live streams within the tenant hierarchy. An instance that lost its connection catches up from the last id.
+
+Without the broker, requests work as usual, events wait, and `/health` shows `redpandaConnected: false` and `eventsPending`. `KAFKA_DISABLED=true` writes events straight to the log. `KAFKA_TOPIC_PREFIX` lets several environments share a broker.
 
 | Topic | Trigger | Key |
 | :--- | :--- | :--- |
 | `chaincore.pos.recorded` | New store POS sale recorded | `store-{id}` |
 | `chaincore.audit.updated` | Stock count submitted | `store-{id}` |
 | `chaincore.shrinkage.alert` | A submitted count shows `> +8%` or unexplained loss | `store-{id}` |
-| `chaincore.royalty.settled` | Monthly royalty invoice issued or paid | `{invoiceCode}` |
-| `chaincore.supply.delivered` | Delivery confirmed | `store-{id}` |
+| `chaincore.royalty.settled` | Royalty invoice changed; `action` is `ISSUED`, `DISPUTED`, `PAID` or `VOIDED` | `{invoiceCode}` |
+| `chaincore.supply.updated` | Supply order placed or sent; `action` is `CREATED` or `DISPATCHED` | `{orderCode}` |
+| `chaincore.supply.delivered` | Delivery confirmed | `{orderCode}` |

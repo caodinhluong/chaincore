@@ -234,7 +234,7 @@ export const recordPosSale = (payload: {
   qtySold: number;
   promoDiscountVnd?: number;
 }) =>
-  apiFetch<{ sale: unknown; eventTransport: string }>("/v1/pos-sales", {
+  apiFetch<{ sale: unknown }>("/v1/pos-sales", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -249,7 +249,7 @@ export const upsertInventoryAudit = (
     closingQty: number;
   },
 ) =>
-  apiFetch<{ analysis: BomVarianceResponse; eventTransport: string }>(
+  apiFetch<{ analysis: BomVarianceResponse }>(
     `/v1/stores/${storeId}/inventory-audits`,
     {
       method: "PUT",
@@ -259,7 +259,7 @@ export const upsertInventoryAudit = (
   );
 
 export const settleStoreRoyalty = (storeId: number, period: string) =>
-  apiFetch<{ invoice: RoyaltyInvoiceRow; eventTransport: string }>(
+  apiFetch<{ invoice: RoyaltyInvoiceRow }>(
     `/v1/stores/${storeId}/royalties/settle?period=${encodeURIComponent(period)}`,
     { method: "POST" },
   );
@@ -268,7 +268,7 @@ export const fetchRoyalties = () =>
   apiFetch<{ invoices: RoyaltyInvoiceRow[] }>("/v1/royalties");
 
 export const payRoyaltyInvoice = (id: number) =>
-  apiFetch<{ invoice: RoyaltyInvoiceRow; eventTransport: string }>(`/v1/royalties/${id}/pay`, {
+  apiFetch<{ invoice: RoyaltyInvoiceRow }>(`/v1/royalties/${id}/pay`, {
     method: "POST",
   });
 
@@ -303,7 +303,7 @@ export const dispatchSupplyOrder = (id: number) =>
   apiFetch<{ order: SupplyOrderRow }>(`/v1/supply-orders/${id}/dispatch`, { method: "POST" });
 
 export const deliverSupplyOrder = (id: number) =>
-  apiFetch<{ order: SupplyOrderRow; creditedLines: number; eventTransport: string }>(
+  apiFetch<{ order: SupplyOrderRow; creditedLines: number }>(
     `/v1/supply-orders/${id}/deliver`,
     { method: "POST" },
   );

@@ -11,7 +11,7 @@ services:
     volumes:
       - chaincore_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-chaincore} -d ${POSTGRES_DB:-chaincore}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-chaincore} -d ${POSTGRES_DB:-chaincore}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -33,30 +33,47 @@ services:
       - internal://redpanda:9092,external://localhost:${REDPANDA_EXTERNAL_PORT:-19092}
     ports:
       - "127.0.0.1:${REDPANDA_EXTERNAL_PORT:-19092}:19092"
+    volumes:
+      - chaincore_rpdata:/var/lib/redpanda/data
     healthcheck:
       test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 12
 
+  # Runs once and exits. The only service with the owner's rights to the database.
+  migrate:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+    container_name: chaincore-migrate
+    command: ["node", "dist/migrate.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ADMIN_DATABASE_URL: postgresql://${POSTGRES_USER:-chaincore}:${POSTGRES_PASSWORD:-chaincore_dev}@postgres:5432/${POSTGRES_DB:-chaincore}
+      APP_DATABASE_URL: &app_database postgresql://chaincore_app:${APP_DB_PASSWORD:?run "make env" to create .env with a private password}@postgres:5432/${POSTGRES_DB:-chaincore}
+      AUTO_SEED: ${DEMO:-false}
+
   api:
     build:
       context: ./apps/api
       dockerfile: Dockerfile
     container_name: chaincore-api
+    init: true # as process 1 Node would ignore the signal that ends it after the shutdown work
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      # Not "healthy": without the broker the API works too, events wait in the database.
       redpanda:
-        condition: service_healthy
+        condition: service_started
     environment:
       API_PORT: 8087
-      ADMIN_DATABASE_URL: postgresql://${POSTGRES_USER:-chaincore}:${POSTGRES_PASSWORD:-chaincore_dev}@postgres:5432/${POSTGRES_DB:-chaincore}
-      APP_DATABASE_URL: postgresql://chaincore_app:chaincore_rls_pass@postgres:5432/${POSTGRES_DB:-chaincore}
+      APP_DATABASE_URL: *app_database
       KAFKA_BROKERS: redpanda:9092
       KAFKAJS_NO_PARTITIONER_WARNING: "1"
       JWT_SECRET: ${JWT_SECRET:?run "make env" to create .env with a private secret}
-      AUTO_SEED: ${DEMO:-false}
       WEB_ORIGINS: ${WEB_ORIGINS:-http://localhost:${WEB_PORT:-3003},http://127.0.0.1:${WEB_PORT:-3003}}
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
     ports:
@@ -83,3 +100,4 @@ services:
 
 volumes:
   chaincore_pgdata:
+  chaincore_rpdata:
