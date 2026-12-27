@@ -105,5 +105,101 @@ test.describe.serial(
       await expect(page.getByTestId("events-stream-list")).toContainText("chaincore.royalty.settled");
       await expect(page.getByTestId("events-stream-list")).toContainText("chaincore.supply.delivered");
     });
+
+    test("4. HQ sets up a partner, a store and its account; the account replaces its password and is disabled again", async ({
+      page,
+      browser,
+    }) => {
+      const tag = Date.now().toString(36).toUpperCase();
+      const email = `store-${tag.toLowerCase()}@example.com`;
+      const fill = async (values: Record<string, string>) => {
+        for (const [name, value] of Object.entries(values)) await page.getByTestId(`field-${name}`).fill(value);
+      };
+      page.on("dialog", (d) => d.accept());
+      const urls: string[] = [];
+
+      await page.goto("/");
+      await page.getByTestId("demo-login-hq").click();
+      await page.getByTestId("tab-admin").click();
+
+      await page.getByTestId("btn-new-partners").click();
+      await fill({
+        code: `PTN-${tag}`,
+        name: "Da Nang Tea",
+        region: "Central",
+        royaltyRate: "5.5",
+        marketingRate: "2",
+        minRoyaltyFloorVnd: "3000000",
+      });
+      await page.getByTestId("btn-save-admin").click();
+      await expect(page.getByTestId(`row-PTN-${tag}`)).toContainText("5.5% + 2%");
+
+      await page.getByTestId("btn-new-stores").click();
+      await page.getByTestId("field-partnerId").selectOption({ label: `PTN-${tag} · Da Nang Tea` });
+      await fill({ code: `STR-${tag}`, name: "Dragon Bridge", city: "Da Nang", managerName: "Lan" });
+      await page.getByTestId("btn-save-admin").click();
+      await expect(page.getByTestId(`row-STR-${tag}`)).toContainText("Dragon Bridge");
+
+      await page.getByTestId("btn-new-users").click();
+      await fill({ email, displayName: "Lan" });
+      await page.getByTestId("field-storeId").selectOption({ label: `STR-${tag} · Dragon Bridge` });
+      await page.getByTestId("btn-save-admin").click();
+      await expect(page.getByTestId(`row-${email}`)).toContainText("Temporary password");
+      const temporary = await page.getByTestId("temporary-password").locator("code").innerText();
+
+      const other = await browser.newContext();
+      const store = await other.newPage();
+      store.on("request", (r) => urls.push(r.url()));
+      const signIn = async (password: string) => {
+        await store.getByLabel("Email").fill(email);
+        await store.getByLabel("Password").fill(password);
+        await store.getByRole("button", { name: "Sign In with JWT" }).click();
+      };
+      await store.goto("/");
+      await signIn(temporary);
+      await expect(store.getByTestId("password-form")).toContainText("Choose your own password");
+      const change = async (current: string, next: string) => {
+        await store.getByTestId("input-password-current").fill(current);
+        await store.getByTestId("input-password-next").fill(next);
+        await store.getByTestId("input-password-repeat").fill(next);
+        await store.getByTestId("btn-save-password").click();
+      };
+      await change("not the password", "violet harbour 42");
+      await expect(store.getByTestId("password-form").getByRole("alert")).toContainText("current password is wrong");
+      await change(temporary, "violet harbour 42");
+      await expect(store.getByTestId("active-role")).toHaveText("STORE");
+      await expect(store.getByTestId("visible-store-count")).toHaveText("1");
+      await expect(store.getByTestId("sse-status")).toContainText("LIVE SSE");
+      await expect(store.getByTestId("tab-admin")).toHaveCount(0);
+      // The session survives a reload and never appears in an address
+      await store.reload();
+      await expect(store.getByTestId("active-role")).toHaveText("STORE");
+      expect(urls.some((u) => u.endsWith("/v1/events/stream"))).toBe(true);
+      expect(urls.filter((u) => /token|eyJ/i.test(u))).toEqual([]);
+
+      // A new name does not disturb the session
+      await page.getByTestId(`btn-edit-${email}`).click();
+      await fill({ displayName: "Lan Anh" });
+      await page.getByTestId("btn-save-admin").click();
+      await expect(page.getByTestId(`row-${email}`)).toContainText("Lan Anh");
+      await store.reload();
+      await expect(store.getByTestId("active-role")).toHaveText("STORE");
+
+      // Signing out in one tab signs out the other tabs
+      const secondTab = await other.newPage();
+      await secondTab.goto("/");
+      await secondTab.getByTestId("logout-btn").click();
+      await expect(store.getByTestId("auth-notice")).toContainText("session has ended");
+      await signIn("violet harbour 42");
+      await expect(store.getByTestId("sse-status")).toContainText("LIVE SSE");
+
+      // Without any click: the live stream is closed and the console asks to sign in again
+      await page.getByTestId(`btn-toggle-${email}`).click();
+      await expect(page.getByTestId(`row-${email}`)).toContainText("Disabled");
+      await expect(store.getByTestId("auth-notice")).toContainText("session has ended", { timeout: 20_000 });
+      await signIn("violet harbour 42");
+      await expect(store.getByRole("alert").first()).toContainText("Invalid email or password");
+      await other.close();
+    });
   },
 );

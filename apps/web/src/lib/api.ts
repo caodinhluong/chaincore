@@ -1,10 +1,17 @@
 import { fmtVND, type TenantRole, type VarianceStatus } from "./chaincore-helpers";
+import { createSseParser, type SseMessage } from "./sse";
 
 export { fmtVND };
 export type { TenantRole };
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8087";
 const SESSION_KEY = "chaincore_v2_session";
+/** Whether a storage event means that another tab signed out or signed in as somebody else. */
+export const isOtherSession = (e: StorageEvent, token: string) =>
+  (e.key === SESSION_KEY || e.key === null) && getStoredSession()?.token !== token;
+
+/** Sent on window when the API no longer accepts the session. */
+export const SESSION_ENDED = "chaincore-session-ended";
 
 export interface AuthUser {
   id: number;
@@ -13,6 +20,8 @@ export interface AuthUser {
   role: TenantRole;
   partnerId: number | null;
   storeId: number | null;
+  /** Set after somebody else chose the password. The API answers nothing else until it is changed. */
+  mustChangePassword: boolean;
 }
 
 export interface AuthSession {
@@ -42,6 +51,13 @@ export function clearSession(): void {
   window.localStorage.removeItem(SESSION_KEY);
 }
 
+/** An answer to a session that is no longer the stored one, say after switching accounts, ends nothing. */
+function endSession(token: string | undefined): void {
+  if (!token || getStoredSession()?.token !== token) return;
+  clearSession();
+  window.dispatchEvent(new Event(SESSION_ENDED));
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const session = getStoredSession();
   const headers: Record<string, string> = {
@@ -56,6 +72,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     headers,
     cache: "no-store",
   });
+  if (res.status === 401) endSession(session?.token);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -66,7 +83,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
-  return res.json() as Promise<T>;
+  return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
 export async function login(email: string, password: string): Promise<AuthSession> {
@@ -94,6 +111,60 @@ export async function fetchMe(): Promise<AuthUser> {
   const data = await apiFetch<{ user: AuthUser }>("/v1/auth/me");
   return data.user;
 }
+
+/** Ends the session on the server too. The browser forgets it in any case. */
+export async function logout(): Promise<void> {
+  const token = getStoredSession()?.token;
+  clearSession();
+  if (!token) return;
+  await fetch(`${API_BASE}/v1/auth/logout`, { method: "POST", headers: { Authorization: `Bearer ${token}` } }).catch(
+    () => {},
+  );
+}
+
+const send = <T>(method: string, path: string, body: unknown = {}) =>
+  apiFetch<T>(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+export const changePassword = (currentPassword: string, newPassword: string) =>
+  send<void>("POST", "/v1/auth/password", { currentPassword, newPassword });
+
+export interface AdminPartner {
+  id: number;
+  code: string;
+  name: string;
+  region: string;
+  royalty_rate: number;
+  marketing_rate: number;
+  min_royalty_floor_vnd: string;
+}
+
+export interface AdminUser {
+  id: number;
+  email: string;
+  display_name: string;
+  role: TenantRole;
+  partner_id: number | null;
+  store_id: number | null;
+  disabled_at: string | null;
+  must_change_password: boolean;
+}
+
+export interface AdminData {
+  partners: AdminPartner[];
+  stores: Array<Omit<StoreRow, "partner_name">>;
+  users: AdminUser[];
+}
+
+export type AdminKind = "partners" | "stores" | "users";
+
+export const fetchAdmin = () => apiFetch<AdminData>("/v1/admin");
+
+/** Adds a row, or changes the one with the id. A new account comes with a password that is shown once. */
+export const saveAdmin = (kind: AdminKind, id: number | null, body: Record<string, unknown>) =>
+  send<{ temporaryPassword?: string }>(id ? "PATCH" : "POST", `/v1/admin/${kind}${id ? `/${id}` : ""}`, body);
+
+export const resetPassword = (id: number) =>
+  send<{ temporaryPassword: string }>("POST", `/v1/admin/users/${id}/reset-password`);
 
 export interface StoreRow {
   id: number;
@@ -316,6 +387,7 @@ export async function downloadCsv(path: string, filename: string): Promise<void>
   const res = await fetch(`${API_BASE}${path}`, {
     headers: session?.token ? { Authorization: `Bearer ${session.token}` } : {},
   });
+  if (res.status === 401) endSession(session?.token);
   if (!res.ok) throw new Error(`Export failed (HTTP ${res.status})`);
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
@@ -328,6 +400,37 @@ export async function downloadCsv(path: string, filename: string): Promise<void>
   URL.revokeObjectURL(url);
 }
 
-export function buildSseUrl(token: string): string {
-  return `${API_BASE}/v1/events/stream?token=${encodeURIComponent(token)}`;
+/**
+ * The live events of the session, until the returned function is called. EventSource cannot send a header, and a token
+ * in the address would end up in logs.
+ */
+export function openEventStream(
+  token: string,
+  on: { message: (message: SseMessage) => void; offline: () => void },
+): () => void {
+  const stop = new AbortController();
+  const read = async () => {
+    const res = await fetch(`${API_BASE}/v1/events/stream`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      signal: stop.signal,
+    });
+    if (res.status === 401) {
+      endSession(token);
+      stop.abort();
+    }
+    if (!res.ok || !res.body) return;
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    const parse = createSseParser();
+    for (let part = await reader.read(); !part.done; part = await reader.read()) parse(part.value).forEach(on.message);
+  };
+  void (async () => {
+    while (!stop.signal.aborted) {
+      await read().catch(() => {});
+      if (stop.signal.aborted) return;
+      on.offline();
+      await new Promise((r) => setTimeout(r, 3_000));
+    }
+  })();
+  return () => stop.abort();
 }
