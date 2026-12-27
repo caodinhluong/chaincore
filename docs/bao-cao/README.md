@@ -17,7 +17,7 @@ ChainCore là nền tảng vận hành cho **một chuỗi F&B nhượng quyền
 | Integration (4), stress (3), E2E (3) | **Chưa kiểm chứng được**: cần PostgreSQL + Redpanda, máy phân tích không có và không được dùng Docker |
 | Toàn bộ mã nguồn, cấu hình, CI, tài liệu | Đã đọc đầy đủ từng file |
 
-> **Cập nhật 2026-12-27:** phần dưới mô tả commit `e5c162f`. Bốn vấn đề đầu trong "Năm vấn đề lớn nhất" đã sửa ở Đợt 1; vấn đề số 5 còn nguyên, là việc chính của Đợt 2.
+> **Cập nhật 2026-12-27:** phần dưới mô tả commit `e5c162f`. Bốn vấn đề đầu trong "Năm vấn đề lớn nhất" đã sửa ở Đợt 1; vấn đề số 5 đã sửa ở Đợt 2 (phần nền).
 
 Đây là một bản demo portfolio hoàn chỉnh về luồng, nhưng **chưa an toàn để dùng với dữ liệu thật** do các vấn đề nêu dưới.
 
@@ -45,4 +45,5 @@ ChainCore là nền tảng vận hành cho **một chuỗi F&B nhượng quyền
 | [02 — Kiến trúc](02-kien-truc.md) | Sơ đồ thành phần, mô hình dữ liệu vật lý và RLS, 22 API, luồng kỹ thuật, tương tranh, bảo mật, frontend, vận hành, đánh giá ADR |
 | [03 — Công nghệ](03-cong-nghe.md) | Phiên bản chính xác, đánh giá cách dùng, chiến lược kiểm thử và kết quả chạy thật, CI, biến môi trường |
 | [05 — Kết quả nâng cấp Đợt 1](05-ket-qua-nang-cap-dot-1.md) | Đã sửa gì, bằng chứng, lưu ý khi nâng cấp, phần còn lại |
+| [06 — Kết quả nâng cấp Đợt 2, phần nền](06-ket-qua-nang-cap-dot-2.md) | Tách quyền cơ sở dữ liệu, outbox cho sự kiện, bằng chứng, lưu ý khi nâng cấp |
 | [04 — Đánh giá và lộ trình nâng cấp](04-danh-gia-va-lo-trinh-nang-cap.md) | Đối chiếu README ↔ mã, 9 mục bảo mật + 13 lỗi + 13 nợ kỹ thuật, lộ trình 3 đợt, 5 việc làm trước |

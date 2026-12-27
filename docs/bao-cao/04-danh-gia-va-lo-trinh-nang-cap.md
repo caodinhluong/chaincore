@@ -6,7 +6,7 @@
 
 > **Bổ sung 2026-12-27: đã tái hiện ở runtime** trên PostgreSQL 16 và Redpanda v24.2 thật, cùng commit `e5c162f`. Các mục SEC-01, SEC-02, SEC-03, SEC-07, BUG-01, BUG-02, BUG-03, BUG-04, BUG-05, BUG-12, BUG-13 đều xảy ra đúng như mô tả, số tiền khớp phần tính tay. Riêng BUG-03 nặng hơn: khi broker treo, request chưa trả lời sau 30 giây dù dữ liệu đã ghi, và `/health` vẫn báo `redpandaConnected: true`. Layer 3 (4/4) và Layer 4 (3/3) chạy đạt trên cùng hạ tầng; Layer 5 chưa chạy.
 
-> **Trạng thái 2026-12-27:** toàn bộ Đợt 1 (U1-1 đến U1-8) cùng phần "chỉ HQ xác nhận đã thu" của U2-4 đã làm xong. Các mục SEC-01, 02, 03, 04, 07, BUG-01, 02, 04, 05, 12, 13 đã sửa; SEC-09 và BUG-10 sửa một phần. Chi tiết và bằng chứng: [05 — Kết quả nâng cấp Đợt 1](05-ket-qua-nang-cap-dot-1.md). Số dòng trong file này là của commit `e5c162f`.
+> **Trạng thái 2026-12-27:** toàn bộ Đợt 1 (U1-1 đến U1-8) cùng phần "chỉ HQ xác nhận đã thu" của U2-4 đã làm xong. Các mục SEC-01, 02, 03, 04, 07, BUG-01, 02, 04, 05, 12, 13 đã sửa; SEC-09 và BUG-10 sửa một phần. Chi tiết và bằng chứng: [05 — Kết quả nâng cấp Đợt 1](05-ket-qua-nang-cap-dot-1.md). U2-1 và U2-2 của Đợt 2 cũng đã xong: [06 — Kết quả nâng cấp Đợt 2, phần nền](06-ket-qua-nang-cap-dot-2.md). Số dòng trong file này là của commit `e5c162f`.
 
 ## 1. Đối chiếu README ↔ mã thực tế
 

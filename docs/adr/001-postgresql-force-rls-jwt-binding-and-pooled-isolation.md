@@ -21,4 +21,5 @@ In multi-tenant SaaS and franchise systems, relying purely on application-level 
 
 - Rows outside the tenant are refused inside the PostgreSQL kernel (`SQLSTATE 42501`), even if an application bug omits a check.
 - **Amended 2026-12-27.** The policies check one column each, so a partner could write rows for a rival's store under its own `partner_id`, and a store could book its sales under a rival partner. Composite foreign keys `(store_id, partner_id) → stores (id, partner_id)` now make a mismatched pair impossible, and the API derives the partner from the store instead of the request. At the first start on an older database such rows are moved to the store's owner and logged for review.
+- **Amended by [ADR-003](003-separate-migrations-least-privilege-and-outbox.md).** The API no longer has an owner connection, and `supply_order_items` and `event_outbox` are protected too.
 - Transaction-scoped `SET LOCAL` guarantees zero GUC state bleed when pooled connections are recycled across concurrent tenants (verified by 15-way mixed-tenant connection-pool storm in `tests/stress.spec.ts` with `0` leaks).
