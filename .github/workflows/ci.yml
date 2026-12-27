@@ -11,16 +11,16 @@ jobs:
   unit-and-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
 
       - name: Layer 1 - Backend Pure Engine Unit Tests & Coverage (>= 85%)
         working-directory: apps/api
         run: |
-          npm ci || npm install
+          npm ci
           npm run test:cov
           npm run build
 
@@ -29,7 +29,7 @@ jobs:
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
         run: |
-          npm ci || npm install
+          npm ci
           npm test
           npm run typecheck
           npm run build
@@ -39,15 +39,15 @@ jobs:
     needs: unit-and-build
     env:
       ADMIN_DATABASE_URL: postgresql://chaincore:chaincore_dev@127.0.0.1:5442/chaincore
-      APP_DATABASE_URL: postgresql://chaincore_app:chaincore_rls_pass@127.0.0.1:5442/chaincore
+      APP_DATABASE_URL: postgresql://chaincore_app:ci_only@127.0.0.1:5442/chaincore
       KAFKA_BROKERS: 127.0.0.1:19092
       KAFKAJS_NO_PARTITIONER_WARNING: "1"
       JWT_SECRET: ci-only-secret-that-protects-nothing-at-all
       AUTO_SEED: "true"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -67,7 +67,7 @@ jobs:
       - name: Install & Build API
         working-directory: apps/api
         run: |
-          npm ci || npm install
+          npm ci
           npm run build
 
       - name: Layer 3 - Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka Integration
@@ -81,15 +81,9 @@ jobs:
       - name: Layer 5 - Real Chromium Full-Stack Playwright E2E
         run: |
           cd apps/api
-          node -e "
-            const { RlsDbService } = require('./dist/db/rls.service');
-            (async () => {
-              const db = new RlsDbService();
-              await db.onModuleInit();
-              await db.resetAndReseed();
-              await db.onApplicationShutdown();
-            })();
-          "
+          node dist/migrate.js
+          # The API has to work without the owner's connection
+          unset ADMIN_DATABASE_URL
           KAFKA_GROUP_ID="chaincore-e2e-ci" API_PORT=8087 node dist/main.js > /tmp/api.log 2>&1 &
           API_PID=$!
           for i in $(seq 1 30); do
@@ -98,7 +92,7 @@ jobs:
           done
 
           cd ../web
-          npm ci || npm install
+          npm ci
           npx playwright install chromium
           NEXT_PUBLIC_API_URL=http://127.0.0.1:8087 NEXT_PUBLIC_DEMO_LOGIN=true npm run build
           cp -r .next/static .next/standalone/.next/static
