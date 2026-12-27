@@ -1,4 +1,4 @@
-import { fmtVND, type TenantRole } from "./chaincore-helpers";
+import { fmtVND, type TenantRole, type VarianceStatus } from "./chaincore-helpers";
 
 export { fmtVND };
 export type { TenantRole };
@@ -127,7 +127,7 @@ export interface BomVarianceResponse {
     ingredientId: number;
     openingQty: number;
     receivedQty: number;
-    closingQty: number;
+    closingQty: number | null;
   }>;
   explosion: {
     rows: Array<{
@@ -136,11 +136,11 @@ export interface BomVarianceResponse {
       ingredientName: string;
       unit: string;
       theoreticalConsumed: number;
-      actualConsumed: number;
-      varianceQty: number;
-      variancePct: number;
-      varianceCostVnd: number;
-      status: "SHRINKAGE_ALERT" | "UNDER_PORTION_ALERT" | "NORMAL";
+      actualConsumed: number | null;
+      varianceQty: number | null;
+      variancePct: number | null;
+      varianceCostVnd: number | null;
+      status: VarianceStatus;
     }>;
     totalTheoreticalCostVnd: number;
     totalActualCostVnd: number;
@@ -179,6 +179,8 @@ export interface RoyaltyInvoiceRow {
   brand_compliant: boolean;
   max_shrinkage_pct: number;
   settled_at: string;
+  /** Made before its month was over: HQ may void it even when paid. */
+  settled_early: boolean;
 }
 
 export interface SupplyOrderRow {
@@ -222,12 +224,12 @@ export const fetchStores = () =>
 
 export const fetchCatalog = () => apiFetch<CatalogResponse>("/v1/catalog");
 
-export const fetchBomVariance = (storeId: number, period = "2026-12") =>
+export const fetchBomVariance = (storeId: number, period: string) =>
   apiFetch<BomVarianceResponse>(`/v1/stores/${storeId}/bom-variance?period=${encodeURIComponent(period)}`);
 
 export const recordPosSale = (payload: {
-  partnerId?: number;
   storeId: number;
+  periodYm?: string;
   menuItemId: number;
   qtySold: number;
   promoDiscountVnd?: number;
@@ -241,11 +243,9 @@ export const recordPosSale = (payload: {
 export const upsertInventoryAudit = (
   storeId: number,
   payload: {
-    partnerId?: number;
-    periodYm?: string;
+    periodYm: string;
     ingredientId: number;
     openingQty: number;
-    receivedQty: number;
     closingQty: number;
   },
 ) =>
@@ -258,7 +258,7 @@ export const upsertInventoryAudit = (
     },
   );
 
-export const settleStoreRoyalty = (storeId: number, period = "2026-12") =>
+export const settleStoreRoyalty = (storeId: number, period: string) =>
   apiFetch<{ invoice: RoyaltyInvoiceRow; eventTransport: string }>(
     `/v1/stores/${storeId}/royalties/settle?period=${encodeURIComponent(period)}`,
     { method: "POST" },
@@ -288,7 +288,6 @@ export const fetchSupplyOrders = () =>
   apiFetch<{ orders: SupplyOrderRow[] }>("/v1/supply-orders");
 
 export const createSupplyOrder = (payload: {
-  partnerId?: number;
   storeId: number;
   periodYm?: string;
   notes?: string;

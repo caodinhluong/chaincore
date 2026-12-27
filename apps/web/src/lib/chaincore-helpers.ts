@@ -1,11 +1,61 @@
 export type TenantRole = "HQ" | "PARTNER" | "STORE";
 
-export function canSettleOrPay(role?: TenantRole | null): boolean {
+export function canSettle(role?: TenantRole | null): boolean {
   return role === "HQ" || role === "PARTNER";
 }
 
-export function canDispatchOrVoid(role?: TenantRole | null): boolean {
+/** Dispatching, voiding and confirming a payment. */
+export function isHq(role?: TenantRole | null): boolean {
   return role === "HQ";
+}
+
+/** The running month in the business time zone, as YYYY-MM. The API decides by the same rule. */
+export function currentPeriod(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Ho_Chi_Minh",
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(now);
+  const part = (type: string) => parts.find((p) => p.type === type)?.value;
+  return `${part("year")}-${part("month")}`;
+}
+
+/** The running month and those before it, newest first. */
+export function recentPeriods(count: number, now: Date = new Date()): string[] {
+  const [year, month] = currentPeriod(now).split("-").map(Number);
+  return Array.from({ length: count }, (_, i) => new Date(Date.UTC(year, month - 1 - i)).toISOString().slice(0, 7));
+}
+
+/** Set only in a build made for the demo, see AuthGate. */
+export const DEMO_BUILD = process.env.NEXT_PUBLIC_DEMO_LOGIN === "true";
+
+export type VarianceStatus =
+  | "SHRINKAGE_ALERT"
+  | "UNDER_PORTION_ALERT"
+  | "MISSING_AUDIT"
+  | "UNEXPECTED_USAGE"
+  | "NORMAL";
+
+/** Why a store gets the rebate or not, in one label. */
+export function complianceLabel(compliant: boolean, statuses: VarianceStatus[]): string {
+  if (compliant) return "BRAND COMPLIANT (Earns 1.5% Rebate)";
+  if (statuses.includes("MISSING_AUDIT")) return "STOCK COUNT MISSING (No Rebate)";
+  if (statuses.includes("UNDER_PORTION_ALERT") && !statuses.some((s) => s === "SHRINKAGE_ALERT" || s === "UNEXPECTED_USAGE")) {
+    return "UNDER-PORTIONED (Rebate Forfeited)";
+  }
+  return "SHRINKAGE BREACH (Rebate Forfeited)";
+}
+
+export function varianceTone(status: VarianceStatus): { text: string; badge: string } {
+  switch (status) {
+    case "NORMAL":
+      return { text: "text-emerald-400", badge: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300" };
+    case "SHRINKAGE_ALERT":
+    case "UNEXPECTED_USAGE":
+      return { text: "text-rose-400", badge: "border-rose-500/40 bg-rose-500/15 text-rose-300" };
+    default:
+      return { text: "text-amber-300", badge: "border-amber-500/40 bg-amber-500/15 text-amber-300" };
+  }
 }
 
 export function fmtVND(v: number | string): string {

@@ -47,10 +47,15 @@ import {
   type SupplyOrderRow,
 } from "@/lib/api";
 import {
-  canDispatchOrVoid,
-  canSettleOrPay,
+  canSettle as canSettleRole,
+  complianceLabel,
+  currentPeriod,
+  DEMO_BUILD,
   invoiceStatusBadgeClass,
+  isHq as isHqRole,
+  recentPeriods,
   supplyStatusBadgeClass,
+  varianceTone,
 } from "@/lib/chaincore-helpers";
 
 export default function ChainCoreConsole() {
@@ -61,6 +66,7 @@ export default function ChainCoreConsole() {
   const [stores, setStores] = useState<StoreRow[]>([]);
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [selectedStoreId, setSelectedStoreId] = useState<number | null>(null);
+  const [period, setPeriod] = useState<string>(() => currentPeriod());
   const [bom, setBom] = useState<BomVarianceResponse | null>(null);
   const [invoices, setInvoices] = useState<RoyaltyInvoiceRow[]>([]);
   const [supplyOrders, setSupplyOrders] = useState<SupplyOrderRow[]>([]);
@@ -73,9 +79,8 @@ export default function ChainCoreConsole() {
 
   // Physical audit remediation form state (default ingredientId 3 = ING-PEARL)
   const [auditIngId, setAuditIngId] = useState<number>(3);
-  const [auditOpening, setAuditOpening] = useState<number>(25000);
-  const [auditReceived, setAuditReceived] = useState<number>(70000);
-  const [auditClosing, setAuditClosing] = useState<number>(21560);
+  const [auditOpening, setAuditOpening] = useState<number>(0);
+  const [auditClosing, setAuditClosing] = useState<number>(0);
 
   // Central Kitchen supply order form state
   const [supplyStoreId, setSupplyStoreId] = useState<number>(1);
@@ -92,8 +97,13 @@ export default function ChainCoreConsole() {
   const refreshSeqRef = useRef(0);
   const sseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const canSettle = canSettleOrPay(session?.user.role);
-  const isHq = canDispatchOrVoid(session?.user.role);
+  const canSettle = canSettleRole(session?.user.role);
+  const isHq = isHqRole(session?.user.role);
+  const periodRunning = period >= currentPeriod();
+  const closingInvoice = invoices.find(
+    (i) => i.store_id === selectedStoreId && i.period_ym === period && i.status !== "VOIDED",
+  );
+  const auditRow = bom?.audits.find((a) => a.ingredientId === auditIngId);
 
   useEffect(() => {
     const saved = getStoredSession();
@@ -184,18 +194,24 @@ export default function ChainCoreConsole() {
 
   useEffect(() => {
     if (!session || !selectedStoreId) return;
-    fetchBomVariance(selectedStoreId)
-      .then((res) => {
-        setBom(res);
-        const match = res.audits.find((a) => a.ingredientId === auditIngId);
-        if (match) {
-          setAuditOpening(match.openingQty);
-          setAuditReceived(match.receivedQty);
-          setAuditClosing(match.closingQty);
-        }
-      })
-      .catch((e) => setBanner({ kind: "err", text: e instanceof Error ? e.message : "BOM failed" }));
-  }, [session, selectedStoreId, auditIngId]);
+    let current = true;
+    setBom(null);
+    fetchBomVariance(selectedStoreId, period)
+      .then((res) => current && setBom(res))
+      .catch(
+        (e) => current && setBanner({ kind: "err", text: e instanceof Error ? e.message : "BOM failed" }),
+      );
+    return () => {
+      current = false;
+    };
+  }, [session, selectedStoreId, period]);
+
+  // The count form starts from what is stored for the chosen ingredient, never from the numbers of another one.
+  // It does not depend on `bom` itself: a reload with the same numbers must not wipe what is being typed.
+  useEffect(() => {
+    setAuditOpening(auditRow?.openingQty ?? 0);
+    setAuditClosing(auditRow?.closingQty ?? 0);
+  }, [selectedStoreId, period, auditIngId, auditRow?.openingQty, auditRow?.closingQty]);
 
   const handleLogout = () => {
     clearSession();
@@ -209,21 +225,16 @@ export default function ChainCoreConsole() {
     setEvents([]);
     setBanner(null);
     setLastLiveTopic(null);
+    setPeriod(currentPeriod());
   };
 
   const handleCrossTenantProbe = async () => {
     if (!session) return;
     setBusy(true);
     setBanner(null);
-    const rival =
-      session.user.partnerId === 2 ? { partnerId: 1, storeId: 1 } : { partnerId: 2, storeId: 3 };
     try {
-      await recordPosSale({ ...rival, menuItemId: 1, qtySold: 5 });
-      setBanner({
-        kind: "ok",
-        text: "Write succeeded because active JWT role is HQ (unrestricted top-level franchisor). Switch to Partner or Store tenant to verify PostgreSQL FORCE RLS kernel block!",
-      });
-      await refreshAll();
+      await recordPosSale({ storeId: session.user.partnerId === 2 ? 1 : 3, menuItemId: 1, qtySold: 5 });
+      setBanner({ kind: "err", text: "RLS FAILURE: a sale was written into a store of another partner!" });
     } catch (e) {
       setBanner({
         kind: "err",
@@ -242,15 +253,16 @@ export default function ChainCoreConsole() {
     try {
       const res = await recordPosSale({
         storeId: selectedStoreId,
+        periodYm: period,
         menuItemId: posMenuId,
         qtySold: posQty,
       });
       setBanner({
         kind: "ok",
-        text: `Recorded ${posQty} POS unit(s) for store #${selectedStoreId} (emitted via ${res.eventTransport}).`,
+        text: `Recorded ${posQty} POS unit(s) for store #${selectedStoreId} in ${period} (emitted via ${res.eventTransport}).`,
       });
       await refreshAll();
-      const refreshedBom = await fetchBomVariance(selectedStoreId);
+      const refreshedBom = await fetchBomVariance(selectedStoreId, period);
       setBom(refreshedBom);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : "POS record failed" });
@@ -266,16 +278,19 @@ export default function ChainCoreConsole() {
     setBanner(null);
     try {
       const res = await upsertInventoryAudit(selectedStoreId, {
+        periodYm: period,
         ingredientId: auditIngId,
         openingQty: auditOpening,
-        receivedQty: auditReceived,
         closingQty: auditClosing,
       });
       setBom(res.analysis);
       setBanner({
         kind: "ok",
         text: `Updated physical audit — Peak Shrinkage: ${res.analysis.explosion.maxShrinkagePct}% (${
-          res.analysis.explosion.brandCompliant ? "BRAND COMPLIANT" : "SHRINKAGE BREACH"
+          complianceLabel(
+            res.analysis.explosion.brandCompliant,
+            res.analysis.explosion.rows.map((r) => r.status),
+          )
         }) via ${res.eventTransport}.`,
       });
       await refreshAll();
@@ -291,7 +306,7 @@ export default function ChainCoreConsole() {
     setBusy(true);
     setBanner(null);
     try {
-      const res = await settleStoreRoyalty(selectedStoreId);
+      const res = await settleStoreRoyalty(selectedStoreId, period);
       setBanner({
         kind: "ok",
         text: `Settled ${res.invoice.invoice_code} (${fmtVND(res.invoice.total_due_vnd)}) via ${res.eventTransport}!`,
@@ -397,7 +412,7 @@ export default function ChainCoreConsole() {
       });
       await refreshAll();
       if (selectedStoreId) {
-        const refreshedBom = await fetchBomVariance(selectedStoreId);
+        const refreshedBom = await fetchBomVariance(selectedStoreId, period);
         setBom(refreshedBom);
       }
     } catch (err) {
@@ -471,16 +486,19 @@ export default function ChainCoreConsole() {
             >
               {session.user.role}
             </span>
-            <button
-              type="button"
-              data-testid="btn-rls-probe"
-              onClick={handleCrossTenantProbe}
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
-            >
-              <ShieldAlert className="h-3.5 w-3.5" />
-              Test Cross-Tenant RLS Block
-            </button>
+            {/* Only the demo data is known to have a store of somebody else; HQ may write everywhere */}
+            {DEMO_BUILD && !isHq && (
+              <button
+                type="button"
+                data-testid="btn-rls-probe"
+                onClick={handleCrossTenantProbe}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                Test Cross-Tenant RLS Block
+              </button>
+            )}
             <button
               type="button"
               data-testid="logout-btn"
@@ -590,7 +608,23 @@ export default function ChainCoreConsole() {
             </button>
           </div>
 
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+              Period
+              <select
+                data-testid="select-period"
+                value={period}
+                disabled={busy}
+                onChange={(e) => setPeriod(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+              >
+                {recentPeriods(24).map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </label>
             {selectedStoreId && (
               <button
                 type="button"
@@ -598,8 +632,8 @@ export default function ChainCoreConsole() {
                 disabled={busy}
                 onClick={() =>
                   handleExportCsv(
-                    `/v1/stores/${selectedStoreId}/bom-variance/export.csv`,
-                    `chaincore-bom-store-${selectedStoreId}.csv`,
+                    `/v1/stores/${selectedStoreId}/bom-variance/export.csv?period=${period}`,
+                    `chaincore-bom-store-${selectedStoreId}-${period}.csv`,
                   )
                 }
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
@@ -632,6 +666,7 @@ export default function ChainCoreConsole() {
                   key={st.id}
                   type="button"
                   data-testid={`store-card-${st.code}`}
+                  disabled={busy}
                   onClick={() => setSelectedStoreId(st.id)}
                   className={`w-full rounded-xl border p-4 text-left transition ${
                     selectedStoreId === st.id
@@ -669,7 +704,7 @@ export default function ChainCoreConsole() {
                             className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300"
                           >
                             <CheckCircle2 className="h-3 w-3" />
-                            BRAND COMPLIANT (Earns 1.5% Rebate)
+                            {complianceLabel(true, [])}
                           </span>
                         ) : (
                           <span
@@ -677,7 +712,7 @@ export default function ChainCoreConsole() {
                             className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[10px] font-bold text-rose-300"
                           >
                             <AlertTriangle className="h-3 w-3" />
-                            SHRINKAGE BREACH (Rebate Forfeited)
+                            {complianceLabel(false, bom.explosion.rows.map((r) => r.status))}
                           </span>
                         )}
                       </div>
@@ -689,6 +724,12 @@ export default function ChainCoreConsole() {
                         </strong>{" "}
                         • Peak Shrinkage: <strong>{bom.explosion.maxShrinkagePct}%</strong>
                       </p>
+                      {closingInvoice && (
+                        <p data-testid="period-closed" className="mt-1 text-xs text-amber-300">
+                          Closed by invoice {closingInvoice.invoice_code}. HQ has to void it before sales or counts can
+                          change.
+                        </p>
+                      )}
                     </div>
 
                     {canSettle && (
@@ -696,7 +737,12 @@ export default function ChainCoreConsole() {
                         type="button"
                         data-testid="btn-settle-royalty"
                         onClick={handleSettle}
-                        disabled={busy}
+                        disabled={busy || periodRunning || Boolean(closingInvoice)}
+                        title={
+                          periodRunning
+                            ? "Only a month that has ended can be settled"
+                            : closingInvoice && "This month has been settled"
+                        }
                         className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
                       >
                         <Coins className="h-4 w-4" />
@@ -731,31 +777,19 @@ export default function ChainCoreConsole() {
                               {r.theoreticalConsumed.toLocaleString()} {r.unit}
                             </td>
                             <td className="py-2.5 pr-3 font-mono text-slate-200">
-                              {r.actualConsumed.toLocaleString()} {r.unit}
+                              {r.actualConsumed === null ? "not counted" : `${r.actualConsumed.toLocaleString()} ${r.unit}`}
                             </td>
                             <td
-                              className={`py-2.5 pr-3 font-mono font-bold ${
-                                r.status === "SHRINKAGE_ALERT"
-                                  ? "text-rose-400"
-                                  : r.status === "UNDER_PORTION_ALERT"
-                                  ? "text-amber-300"
-                                  : "text-emerald-400"
-                              }`}
+                              className={`py-2.5 pr-3 font-mono font-bold ${varianceTone(r.status).text}`}
                             >
-                              {r.variancePct > 0 ? `+${r.variancePct}%` : `${r.variancePct}%`}
+                              {r.variancePct === null ? "—" : `${r.variancePct > 0 ? "+" : ""}${r.variancePct}%`}
                             </td>
                             <td className="py-2.5 pr-3 font-mono text-slate-300">
-                              {fmtVND(r.varianceCostVnd)}
+                              {r.varianceCostVnd === null ? "—" : fmtVND(r.varianceCostVnd)}
                             </td>
                             <td className="py-2.5">
                               <span
-                                className={`rounded border px-2 py-0.5 text-[10px] font-bold ${
-                                  r.status === "SHRINKAGE_ALERT"
-                                    ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
-                                    : r.status === "UNDER_PORTION_ALERT"
-                                    ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                                    : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                                }`}
+                                className={`rounded border px-2 py-0.5 text-[10px] font-bold ${varianceTone(r.status).badge}`}
                               >
                                 {r.status}
                               </span>
@@ -775,13 +809,13 @@ export default function ChainCoreConsole() {
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-slate-400">Royalty (6%)</div>
+                      <div className="text-[10px] text-slate-400">Royalty ({+(bom.store.royalty_rate * 100).toFixed(2)}%)</div>
                       <div className="mt-1 font-mono text-xs font-bold text-slate-200">
                         {fmtVND(bom.royaltyPreview.royaltyFeeVnd)}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-slate-400">Marketing (2%)</div>
+                      <div className="text-[10px] text-slate-400">Marketing ({+(bom.store.marketing_rate * 100).toFixed(2)}%)</div>
                       <div className="mt-1 font-mono text-xs font-bold text-slate-200">
                         {fmtVND(bom.royaltyPreview.marketingFundVnd)}
                       </div>
@@ -833,7 +867,7 @@ export default function ChainCoreConsole() {
                         <button
                           type="submit"
                           data-testid="btn-record-pos"
-                          disabled={busy}
+                          disabled={busy || Boolean(closingInvoice)}
                           className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-500 disabled:opacity-50"
                         >
                           Record POS
@@ -863,21 +897,37 @@ export default function ChainCoreConsole() {
                           ))}
                         </select>
                         <label className="text-[10px] text-slate-400">
+                          Opening Qty
+                          <input
+                            type="number"
+                            data-testid="input-audit-opening"
+                            min={0}
+                            step="any"
+                            value={auditOpening}
+                            onChange={(e) => setAuditOpening(Number(e.target.value) || 0)}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </label>
+                        <label className="text-[10px] text-slate-400">
                           Closing Qty
                           <input
                             type="number"
                             data-testid="input-audit-closing"
                             min={0}
+                            step="any"
                             value={auditClosing}
                             onChange={(e) => setAuditClosing(Number(e.target.value) || 0)}
                             className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
                           />
                         </label>
+                        <p data-testid="audit-received" className="self-center text-[10px] text-slate-400">
+                          Received by delivery: {(auditRow?.receivedQty ?? 0).toLocaleString()}
+                        </p>
                         <div className="flex items-end">
                           <button
                             type="submit"
                             data-testid="btn-submit-audit"
-                            disabled={busy}
+                            disabled={busy || Boolean(closingInvoice)}
                             className="w-full rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-500 disabled:opacity-50"
                           >
                             Update Audit
@@ -942,7 +992,7 @@ export default function ChainCoreConsole() {
                         </td>
                         <td className="py-2.5">
                           <div className="flex flex-wrap gap-1.5">
-                            {canSettle && (inv.status === "ISSUED" || inv.status === "DISPUTED") && (
+                            {isHq && (inv.status === "ISSUED" || inv.status === "DISPUTED") && (
                               <button
                                 type="button"
                                 data-testid={`btn-pay-invoice-${inv.store_code}`}
@@ -950,7 +1000,7 @@ export default function ChainCoreConsole() {
                                 onClick={() => handlePayInvoice(inv.id)}
                                 className="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
                               >
-                                Mark Paid
+                                Confirm Payment
                               </button>
                             )}
                             {inv.status === "ISSUED" && (
@@ -964,7 +1014,7 @@ export default function ChainCoreConsole() {
                                 Dispute
                               </button>
                             )}
-                            {isHq && inv.status !== "PAID" && inv.status !== "VOIDED" && (
+                            {isHq && inv.status !== "VOIDED" && (inv.status !== "PAID" || inv.settled_early) && (
                               <button
                                 type="button"
                                 data-testid={`btn-void-invoice-${inv.store_code}`}
