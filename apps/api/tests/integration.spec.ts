@@ -1,42 +1,7 @@
-import 'reflect-metadata';
 import type { INestApplication } from '@nestjs/common';
-import { NestFactory } from '@nestjs/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AppModule } from '../src/app.module';
-import { RlsDbService } from '../src/db/rls.service';
-
-async function apiJson<T = any>(
-  baseUrl: string,
-  path: string,
-  opts: { method?: string; token?: string; body?: unknown; headers?: Record<string, string> } = {},
-): Promise<{ status: number; data: T }> {
-  const headers: Record<string, string> = { ...(opts.headers || {}) };
-  if (opts.token) headers['Authorization'] = `Bearer ${opts.token}`;
-  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-
-  const res = await fetch(`${baseUrl}${path}`, {
-    method: opts.method || 'GET',
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
-  const text = await res.text();
-  let data: any = text;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    // keep raw text (e.g. CSV)
-  }
-  return { status: res.status, data };
-}
-
-async function login(baseUrl: string, email: string, password: string): Promise<string> {
-  const { status, data } = await apiJson<{ token: string }>(baseUrl, '/v1/auth/login', {
-    method: 'POST',
-    body: { email, password },
-  });
-  expect(status).toBe(200);
-  return data.token;
-}
+import type { RlsDbService } from '../src/db/rls.service';
+import { type Api, ENDED, login, OPEN, startApp } from './support';
 
 async function waitFor<T>(fn: () => Promise<T | null>, timeoutMs = 10_000, intervalMs = 250): Promise<T> {
   const start = Date.now();
@@ -52,36 +17,22 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
   let app: INestApplication;
   let baseUrl: string;
   let db: RlsDbService;
+  let api: Api;
   let hqToken: string;
   let partner1Token: string;
   let partner2Token: string;
   let store1Token: string;
 
   beforeAll(async () => {
-    process.env.ADMIN_DATABASE_URL =
-      process.env.ADMIN_DATABASE_URL || 'postgresql://chaincore:chaincore_dev@127.0.0.1:5442/chaincore';
-    process.env.APP_DATABASE_URL =
-      process.env.APP_DATABASE_URL || 'postgresql://chaincore_app:chaincore_rls_pass@127.0.0.1:5442/chaincore';
-    process.env.KAFKA_BROKERS = process.env.KAFKA_BROKERS || '127.0.0.1:19092';
-    process.env.KAFKA_GROUP_ID = `chaincore-int-${Date.now()}`;
-    process.env.AUTO_SEED = 'true';
-
-    app = await NestFactory.create(AppModule, { logger: false });
-    await app.listen(0, '127.0.0.1');
-    const addr = app.getHttpServer().address();
-    const port = typeof addr === 'object' && addr ? addr.port : 8087;
-    baseUrl = `http://127.0.0.1:${port}`;
-
-    db = app.get(RlsDbService);
-    await db.resetAndReseed();
+    ({ app, baseUrl, db, api } = await startApp('int'));
 
     // Give Redpanda consumer group brief settle time
     await new Promise((r) => setTimeout(r, 800));
 
-    hqToken = await login(baseUrl, 'hq@chaincore.dev', 'HqAdmin@2026');
-    partner1Token = await login(baseUrl, 'saigon@chaincore.dev', 'Partner@2026');
-    partner2Token = await login(baseUrl, 'hanoi@chaincore.dev', 'Partner@2026');
-    store1Token = await login(baseUrl, 'sgn01@chaincore.dev', 'Store@2026');
+    hqToken = await login(api, 'hq');
+    partner1Token = await login(api, 'partner1');
+    partner2Token = await login(api, 'partner2');
+    store1Token = await login(api, 'store1');
   }, 60_000);
 
   afterAll(async () => {
@@ -89,7 +40,7 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
   }, 30_000);
 
   it('1. verifies PostgreSQL 16 FORCE RLS policies (7 tables), NOSUPERUSER app role, Redpanda connection & JWT auth', async () => {
-    const health = await apiJson(baseUrl, '/health');
+    const health = await api('/health');
     expect(health.status).toBe(200);
     expect(health.data.rlsPoliciesActive).toBe(7);
     expect(health.data.appRole).toBe('chaincore_app');
@@ -99,62 +50,70 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
     expect(health.data.storesCount).toBe(3);
 
     // Unauthenticated request rejected even with spoofed X-Tenant-Role: HQ header!
-    const spoof = await apiJson(baseUrl, '/v1/stores', {
+    const spoof = await api('/v1/stores', {
       headers: { 'X-Tenant-Role': 'HQ' },
     });
     expect(spoof.status).toBe(401);
 
     // 3-tier hierarchy via real PostgreSQL FORCE RLS (zero WHERE clauses)
-    const hqStores = await apiJson(baseUrl, '/v1/stores', { token: hqToken });
+    const hqStores = await api('/v1/stores', { token: hqToken });
     expect(hqStores.data.rlsProof.db_user).toBe('chaincore_app');
     expect(hqStores.data.stores).toHaveLength(3);
 
-    const p1Stores = await apiJson(baseUrl, '/v1/stores', { token: partner1Token });
+    const p1Stores = await api('/v1/stores', { token: partner1Token });
     expect(p1Stores.data.stores.map((s: any) => s.code)).toEqual(['STR-SGN-01', 'STR-SGN-02']);
 
-    const p2Stores = await apiJson(baseUrl, '/v1/stores', { token: partner2Token });
+    const p2Stores = await api('/v1/stores', { token: partner2Token });
     expect(p2Stores.data.stores.map((s: any) => s.code)).toEqual(['STR-HAN-01']);
 
-    const s1Stores = await apiJson(baseUrl, '/v1/stores', { token: store1Token });
+    const s1Stores = await api('/v1/stores', { token: store1Token });
     expect(s1Stores.data.stores.map((s: any) => s.code)).toEqual(['STR-SGN-01']);
   });
 
-  it('2. blocks cross-tenant writes at PostgreSQL kernel level (SQLSTATE 42501 -> 403 Forbidden)', async () => {
-    // Store #1 attempts cross-tenant POS sale into Store #3 (Partner 2)
-    const crossPos = await apiJson(baseUrl, '/v1/pos-sales', {
-      method: 'POST',
-      token: store1Token,
-      body: { partnerId: 2, storeId: 3, menuItemId: 1, qtySold: 10 },
-    });
-    expect(crossPos.status).toBe(403);
-    expect(JSON.stringify(crossPos.data)).toContain('42501');
+  it('2. blocks cross-tenant writes: hidden stores answer 404, and PostgreSQL itself refuses the rows', async () => {
+    const sales = async () => (await db.adminPool.query('SELECT COUNT(*)::int AS n FROM pos_sales')).rows[0].n;
+    const before = await sales();
+    for (const token of [store1Token, partner1Token]) {
+      const attempts = [
+        await api('/v1/pos-sales', { method: 'POST', token, body: { storeId: 3, menuItemId: 1, qtySold: 10 } }),
+        await api('/v1/stores/3/inventory-audits', {
+          method: 'PUT',
+          token,
+          body: { ingredientId: 3, openingQty: 100, closingQty: 50 },
+        }),
+        await api('/v1/supply-orders', {
+          method: 'POST',
+          token,
+          body: { storeId: 3, items: [{ ingredientId: 3, qtyOrdered: 1000 }] },
+        }),
+        await api('/v1/stores/3/bom-variance', { token }),
+      ];
+      expect(attempts.map((a) => a.status)).toEqual([404, 404, 404, 404]);
+      expect(attempts[0].data.message).toContain('hidden by PostgreSQL RLS');
+    }
+    expect(await sales()).toBe(before);
 
-    // Store #1 attempts cross-tenant audit update into Store #3
-    const crossAudit = await apiJson(baseUrl, '/v1/stores/3/inventory-audits', {
-      method: 'PUT',
-      token: store1Token,
-      body: { partnerId: 2, ingredientId: 3, openingQty: 100, receivedQty: 100, closingQty: 50 },
-    });
-    expect(crossAudit.status).toBe(403);
-    expect(JSON.stringify(crossAudit.data)).toContain('42501');
-
-    // Store #1 attempts cross-tenant Central Kitchen supply order for Store #3
-    const crossSupply = await apiJson(baseUrl, '/v1/supply-orders', {
-      method: 'POST',
-      token: store1Token,
-      body: { partnerId: 2, storeId: 3, items: [{ ingredientId: 3, qtyOrdered: 1000 }] },
-    });
-    expect(crossSupply.status).toBe(403);
-    expect(JSON.stringify(crossSupply.data)).toContain('42501');
-
-    // Partner #1 cannot read Store #3 BOM variance (hidden by RLS -> 404)
-    const crossRead = await apiJson(baseUrl, '/v1/stores/3/bom-variance', { token: partner1Token });
-    expect(crossRead.status).toBe(404);
+    // The same without the API's own checks, straight through the runtime role.
+    const insert = (role: 'PARTNER' | 'STORE', partnerId: number, storeId: number) =>
+      db
+        .withTenant({ role, partnerId: 1, storeId: role === 'STORE' ? 1 : null }, (c) =>
+          c.query(
+            `INSERT INTO pos_sales (partner_id, store_id, period_ym, menu_item_id, qty_sold, gross_vnd)
+             VALUES ($1, $2, $3, 1, 1, 62000)`,
+            [partnerId, storeId, OPEN],
+          ),
+        )
+        .then(() => 'written', (err) => err.code);
+    expect(await insert('STORE', 2, 3)).toBe('42501'); // another store
+    expect(await insert('PARTNER', 2, 3)).toBe('42501'); // another partner
+    expect(await insert('PARTNER', 1, 3)).toBe('23503'); // another partner's store under the own name
+    expect(await insert('STORE', 2, 1)).toBe('23503'); // the own store under another partner's name
+    expect(await sales()).toBe(before);
   });
 
   it('3. verifies BOM shrinkage remediation unlocking 1.5% rebate, royalty lifecycle (settle -> dispute -> pay), & CSV exports', async () => {
     // Store #1 starts non-compliant (+14.5% Boba Pearl shrinkage -> rebate = 0)
-    const beforeBom = await apiJson(baseUrl, '/v1/stores/1/bom-variance?period=2026-12', {
+    const beforeBom = await api(`/v1/stores/1/bom-variance?period=${ENDED}`, {
       token: store1Token,
     });
     expect(beforeBom.status).toBe(200);
@@ -163,24 +122,24 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
 
     // Remediate Store #1 Boba Pearl physical closing count so actual = 73,440g (+2.0% vs 72,000g)
     // opening 25000 + received 70000 - closing 21560 = 73440 (+2.0%)
-    const updAudit = await apiJson(baseUrl, '/v1/stores/1/inventory-audits', {
+    const updAudit = await api('/v1/stores/1/inventory-audits', {
       method: 'PUT',
       token: store1Token,
-      body: { ingredientId: 3, openingQty: 25000, receivedQty: 70000, closingQty: 21560 },
+      body: { periodYm: ENDED, ingredientId: 3, openingQty: 25000, closingQty: 21560 },
     });
     expect(updAudit.status).toBe(200);
     expect(updAudit.data.analysis.explosion.brandCompliant).toBe(true);
     expect(updAudit.data.analysis.royaltyPreview.complianceRebateVnd).toBeGreaterThan(0);
 
     // Store role forbidden from settling royalties
-    const storeSettle = await apiJson(baseUrl, '/v1/stores/1/royalties/settle?period=2026-12', {
+    const storeSettle = await api(`/v1/stores/1/royalties/settle?period=${ENDED}`, {
       method: 'POST',
       token: store1Token,
     });
     expect(storeSettle.status).toBe(403);
 
     // Partner #1 settles Store #1 royalty -> 201 Created, brand_compliant = true
-    const settled = await apiJson(baseUrl, '/v1/stores/1/royalties/settle?period=2026-12', {
+    const settled = await api(`/v1/stores/1/royalties/settle?period=${ENDED}`, {
       method: 'POST',
       token: partner1Token,
     });
@@ -191,18 +150,18 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
     const invId = settled.data.invoice.id;
 
     // Duplicate settle for same store & period blocked with 409
-    const dupSettle = await apiJson(baseUrl, '/v1/stores/1/royalties/settle?period=2026-12', {
+    const dupSettle = await api(`/v1/stores/1/royalties/settle?period=${ENDED}`, {
       method: 'POST',
       token: hqToken,
     });
     expect(dupSettle.status).toBe(409);
 
     // Partner #2 CANNOT see Partner #1's royalty invoice (PostgreSQL FORCE RLS)
-    const p2Royalties = await apiJson(baseUrl, '/v1/royalties', { token: partner2Token });
+    const p2Royalties = await api('/v1/royalties', { token: partner2Token });
     expect(p2Royalties.data.invoices).toHaveLength(0);
 
-    // Store #1 disputes invoice -> Partner #1 resolves & marks PAID
-    const disputed = await apiJson(baseUrl, `/v1/royalties/${invId}/dispute`, {
+    // Store #1 disputes invoice -> HQ confirms the payment; the one who owes the money cannot
+    const disputed = await api(`/v1/royalties/${invId}/dispute`, {
       method: 'POST',
       token: store1Token,
       body: { reason: 'Confirming promo voucher deduction' },
@@ -210,20 +169,20 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
     expect(disputed.status).toBe(200);
     expect(disputed.data.invoice.status).toBe('DISPUTED');
 
-    const paid = await apiJson(baseUrl, `/v1/royalties/${invId}/pay`, {
-      method: 'POST',
-      token: partner1Token,
-    });
+    const selfPaid = await api(`/v1/royalties/${invId}/pay`, { method: 'POST', token: partner1Token });
+    expect(selfPaid.status).toBe(403);
+    const paid = await api(`/v1/royalties/${invId}/pay`, { method: 'POST', token: hqToken });
     expect(paid.status).toBe(200);
     expect(paid.data.invoice.status).toBe('PAID');
+    expect(paid.data.invoice.dispute_reason).toBe('Confirming promo voucher deduction');
 
     // RFC 4180 CSV exports scoped by RLS
-    const royCsv = await apiJson<string>(baseUrl, '/v1/royalties/export.csv', { token: partner1Token });
+    const royCsv = await api<string>('/v1/royalties/export.csv', { token: partner1Token });
     expect(royCsv.status).toBe(200);
-    expect(royCsv.data).toContain('ROY-STR-SGN-01-2026-12');
+    expect(royCsv.data).toContain(`ROY-STR-SGN-01-${ENDED}`);
     expect(royCsv.data).toContain('PAID');
 
-    const bomCsv = await apiJson<string>(baseUrl, '/v1/stores/1/bom-variance/export.csv', {
+    const bomCsv = await api<string>('/v1/stores/1/bom-variance/export.csv', {
       token: store1Token,
     });
     expect(bomCsv.status).toBe(200);
@@ -264,7 +223,7 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
 
     try {
       // Create new supply order for Store #1 (1000g ING-TEA)
-      const created = await apiJson(baseUrl, '/v1/supply-orders', {
+      const created = await api('/v1/supply-orders', {
         method: 'POST',
         token: store1Token,
         body: { storeId: 1, items: [{ ingredientId: 1, qtyOrdered: 1000 }], notes: 'Urgent Oolong restock' },
@@ -273,21 +232,21 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
       const orderId = created.data.order.id;
 
       // Store #1 cannot dispatch its own order (HQ only)
-      const badDispatch = await apiJson(baseUrl, `/v1/supply-orders/${orderId}/dispatch`, {
+      const badDispatch = await api(`/v1/supply-orders/${orderId}/dispatch`, {
         method: 'POST',
         token: store1Token,
       });
       expect(badDispatch.status).toBe(403);
 
       // HQ dispatches -> Store #1 delivers -> received_qty for ING-TEA increases 30000 -> 31000
-      const dispatched = await apiJson(baseUrl, `/v1/supply-orders/${orderId}/dispatch`, {
+      const dispatched = await api(`/v1/supply-orders/${orderId}/dispatch`, {
         method: 'POST',
         token: hqToken,
       });
       expect(dispatched.status).toBe(200);
       expect(dispatched.data.order.status).toBe('DISPATCHED');
 
-      const delivered = await apiJson(baseUrl, `/v1/supply-orders/${orderId}/deliver`, {
+      const delivered = await api(`/v1/supply-orders/${orderId}/deliver`, {
         method: 'POST',
         token: store1Token,
       });
@@ -296,7 +255,7 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
       expect(delivered.data.order.status).toBe('DELIVERED');
 
       // Verify inventory_audits received_qty incremented atomically (30000 -> 31000)
-      const bomAfter = await apiJson(baseUrl, '/v1/stores/1/bom-variance?period=2026-12', {
+      const bomAfter = await api(`/v1/stores/1/bom-variance?period=${OPEN}`, {
         token: store1Token,
       });
       const teaAudit = bomAfter.data.audits.find((a: any) => a.ingredientId === 1);
@@ -304,7 +263,7 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
 
       // Wait for Redpanda consumer to persist event into RLS-scoped stream_events_log & push SSE to Store #1
       const store1Event = await waitFor(async () => {
-        const ev = await apiJson(baseUrl, '/v1/events', { token: store1Token });
+        const ev = await api('/v1/events', { token: store1Token });
         return ev.data.events.find(
           (e: any) => e.topic === 'chaincore.supply.delivered' && e.transport === 'redpanda',
         );
@@ -318,7 +277,7 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
       expect(p2Chunks.join('')).not.toContain('chaincore.supply.delivered');
 
       // Partner #2's /v1/events also isolated at PostgreSQL FORCE RLS layer (sees zero Store #1 events)
-      const p2Events = await apiJson(baseUrl, '/v1/events', { token: partner2Token });
+      const p2Events = await api('/v1/events', { token: partner2Token });
       expect(p2Events.data.events.every((e: any) => e.partner_id === 2)).toBe(true);
     } finally {
       s1Ctrl.abort();

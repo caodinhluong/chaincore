@@ -13,8 +13,14 @@ interface SseClient {
 export class SseEventService implements OnModuleDestroy {
   private nextId = 1;
   private clients = new Map<number, SseClient>();
+  private closing = false;
 
   subscribe(tenant: TenantContext, res: Response): void {
+    if (this.closing) {
+      // A stream opened while the server shuts down would keep it from ending.
+      res.status(503).end();
+      return;
+    }
     const id = this.nextId++;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -84,6 +90,7 @@ export class SseEventService implements OnModuleDestroy {
   }
 
   onModuleDestroy(): void {
+    this.closing = true;
     for (const id of Array.from(this.clients.keys())) {
       const c = this.clients.get(id);
       if (c) {

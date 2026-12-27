@@ -11,14 +11,16 @@ Built for franchise networks with a strict 3-tier hierarchy (**Franchisor HQ →
 1. **Cryptographic Multi-Tenant JWT → PostgreSQL 16 Kernel `FORCE RLS` (7 Tables)**
    - Client headers (`X-Tenant-*`) are never trusted. Verified **HS256 JWT** claims bind transaction-local PostgreSQL GUCs (`set_config(..., true)`) on a dedicated `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS` role (`chaincore_app`).
    - `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` policies guard **all 7 tenant tables** (`partners`, `stores`, `pos_sales`, `inventory_audits`, `royalty_invoices`, `supply_orders`, `stream_events_log`) for both reads (`USING`) and writes (`WITH CHECK`) with zero manual tenant `WHERE` predicates in application SQL.
-   - Any cross-tenant write attempt (`POST /v1/pos-sales`, `PUT /v1/stores/:id/inventory-audits`, `POST /v1/supply-orders`) is rejected directly by PostgreSQL with **`SQLSTATE 42501` (`403 Forbidden`)**.
+   - Cross-tenant writes are impossible at two levels. The API takes the partner from the store row that RLS shows to the caller, so a hidden store answers **`404`** and a `partnerId` in the request is refused. Below it, PostgreSQL refuses rows outside the tenant (`SQLSTATE 42501`), and composite foreign keys `(store_id, partner_id) → stores` refuse a store under the wrong partner (`23503`).
 
 2. **BOM Recipe Explosion, Live Shrinkage Remediation & Brand Compliance Rebates**
    - Explodes item-level POS volume through HQ BOM recipes (`bom_recipes`) to calculate theoretical raw-material consumption and reconciles against physical inventory audits (`opening + received - closing = actual`).
    - Stores submit updated physical audits (`PUT /v1/stores/:storeId/inventory-audits`) to remediate shrinkage (`> +8%`) or under-portioning (`< -8%`) in real time — automatically unlocking the **`1.5%` Central Kitchen Brand Compliance Rebate** once peak shrinkage drops `<= 5%`.
+   - The rebate needs a **complete count**: a recipe ingredient without one is `MISSING_AUDIT`, stock that disappears without any sale is `UNEXPECTED_USAGE`, and both cost the rebate. Received quantities come only from confirmed deliveries; a count cannot change them.
 
 3. **Row-Locked Royalty Settlement & Central Kitchen Supply Order Lifecycles**
    - **Duplicate-Proof Royalty Billing**: Partial unique index `ux_royalty_active_period` + `pg_advisory_xact_lock` guarantee strictly **1 active invoice per `(store_id, period_ym)`** (`409 Conflict` under concurrent storms), with `FOR UPDATE`-locked `ISSUED → PAID | DISPUTED | VOIDED` transitions and RFC 4180 formula-safe CSV exports.
+   - **Closed Months**: Only a month that has ended (Asia/Ho_Chi_Minh) can be settled. Its invoice closes it for sales and counts (`409`) until HQ voids the invoice; a delivery counts in the month in which it is confirmed. HQ or the partner settles, **only HQ confirms the payment**.
    - **Central Kitchen Replenishment**: Stores order raw ingredients (`MOQ >= 100`), HQ dispatches (`PENDING → DISPATCHED`), and `DELIVERED` locks the order `FOR UPDATE` to atomically credit `inventory_audits.received_qty` strictly once.
 
 4. **Tenant-Isolated Redpanda (Kafka) + Live SSE Streaming**
@@ -45,14 +47,18 @@ Architecture Decision Records:
 
 ---
 
-## Demo Tenant Accounts (Seeded Automatically)
+## Demo Tenant Accounts (`make demo` only)
+
+`make up` starts without any account. `make demo` adds the data and accounts below, for the running and the previous month. Their passwords are public, so never expose a demo on a public address. If a database from an earlier release still has them, the API warns at every start.
+
+There is no screen for creating partners, stores or users yet. Without demo data they have to be inserted with SQL.
 
 | Tier / Role | Email | Password | RLS Visibility & Authority |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 — `HQ`** | `hq@chaincore.dev` | `HqAdmin@2026` | All 2 partners & 3 stores; BOM editor, Central Kitchen Dispatch, Invoice Void |
-| **Tier 2 — `PARTNER #1`** | `saigon@chaincore.dev` | `Partner@2026` | Strictly Stores `#1` & `#2` (Saigon); Royalty Settle & Pay; Hanoi invisible |
+| **Tier 1 — `HQ`** | `hq@chaincore.dev` | `HqAdmin@2026` | All 2 partners & 3 stores; Central Kitchen Dispatch, Payment Confirmation, Invoice Void, BOM changes (API only) |
+| **Tier 2 — `PARTNER #1`** | `saigon@chaincore.dev` | `Partner@2026` | Strictly Stores `#1` & `#2` (Saigon); Royalty Settle; Hanoi invisible |
 | **Tier 2 — `PARTNER #2`** | `hanoi@chaincore.dev` | `Partner@2026` | Strictly Store `#3` (Hanoi); Saigon invisible |
-| **Tier 3 — `STORE #1`** | `sgn01@chaincore.dev` | `Store@2026` | Strictly `STR-SGN-01`; POS, Audit, Supply Request/Deliver; cross-tenant writes blocked (`SQLSTATE 42501`) |
+| **Tier 3 — `STORE #1`** | `sgn01@chaincore.dev` | `Store@2026` | Strictly `STR-SGN-01`; POS, Audit, Supply Request/Deliver; cross-tenant writes blocked |
 | **Tier 3 — `STORE #3`** | `han01@chaincore.dev` | `Store@2026` | Strictly `STR-HAN-01` |
 
 ---
@@ -63,23 +69,32 @@ All 5 verification layers run cleanly against real **PostgreSQL 16**, real **Red
 
 | Layer | Suite | Verified Result |
 | :--- | :--- | :--- |
-| **Layer 1: Backend Unit + Coverage** | `apps/api/src/engines/engines.spec.ts` | **11 / 11 PASSED** (`1.02s`), **`97.87%` stmt coverage** across `src/engines/` (`bom` 100%, `csv` 100%, `royalty` 100%, `supply` 100%, `auth` 93.38%) |
-| **Layer 2: Frontend Unit + Typecheck + Build** | `apps/web/src/lib/__tests__/chaincore.test.ts` + `tsc --noEmit` + `next build` | **3 / 3 PASSED** (`914ms`), **0 TypeScript errors**, Next.js 15 standalone build (`116 kB` First Load JS) |
-| **Layer 3: Real PG16 FORCE RLS + Redpanda Integration** | `apps/api/tests/integration.spec.ts` | **4 / 4 PASSED** (`8.20s`) — 7 RLS policies, `NOSUPERUSER`/`NOBYPASSRLS`, `SQLSTATE 42501` blocks, BOM remediation + 1.5% rebate, royalty & supply lifecycles, CSV exports, real Redpanda + RLS-scoped SSE |
-| **Layer 4: Concurrency Race & Pooled-RLS Stress** | `apps/api/tests/stress.spec.ts` | **3 / 3 PASSED** (`7.38s`) — 10-way royalty settle (`1×201`, `9×409`), 10-way pay + 10-way delivery (`1×200`, `9×409`, exact stock `70000 → 75000`), 15-way mixed-tenant pool storm (`0` leaks) |
-| **Layer 5: Full-Stack Real Chromium E2E** | `apps/web/tests/chaincore.e2e.ts` | **3 / 3 PASSED** (`8.5s`) — JWT AuthGate + 3-tier FORCE RLS + `SQLSTATE 42501`, POS + BOM shrinkage remediation + Royalty settle & pay, Central Kitchen supply order + Redpanda stream |
+| **Layer 1: Backend Unit + Coverage** | `apps/api/src/engines/engines.spec.ts` | **16 / 16 PASSED**, **`98.78%` stmt coverage** across `src/engines/` |
+| **Layer 2: Frontend Unit + Typecheck + Build** | `apps/web/src/lib/__tests__/chaincore.test.ts` + `tsc --noEmit` + `next build` | **5 / 5 PASSED**, **0 TypeScript errors**, Next.js 15 standalone build (`117 kB` First Load JS) |
+| **Layer 3: Real PG16 FORCE RLS + Redpanda Integration** | `apps/api/tests/integration.spec.ts`, `rules.spec.ts` | **13 / 13 PASSED** — 7 RLS policies, `NOSUPERUSER`/`NOBYPASSRLS`, cross-tenant writes refused by API and database, closed months, deliveries, bad input, sign-in limit, upgrade of an older database, lost connections, BOM remediation + 1.5% rebate, royalty & supply lifecycles, CSV exports, real Redpanda + RLS-scoped SSE |
+| **Layer 4: Concurrency Race & Pooled-RLS Stress** | `apps/api/tests/stress.spec.ts` | **4 / 4 PASSED** — 10-way royalty settle (`1×201`, `9×409`), 10-way pay + 10-way delivery (`1×200`, `9×409`, exact stock `70000 → 75000`), 15-way mixed-tenant pool storm (`0` leaks), sales racing with a settlement |
+| **Layer 5: Full-Stack Real Chromium E2E** | `apps/web/tests/chaincore.e2e.ts` | **3 / 3 PASSED** — JWT AuthGate + 3-tier FORCE RLS + cross-tenant write block, POS + BOM shrinkage remediation + Royalty settle & pay, Central Kitchen supply order + Redpanda stream |
 
 ---
 
 ## Quickstart (One Command)
 
 ```bash
-cp .env.example .env
-make up
+make demo   # with demo data and one-click demo sign-in
+make up     # the same without them
 ```
+
+Both create `.env` with a private `JWT_SECRET` on the first run, and replace the value that earlier releases published. The API does not start without one of at least 32 characters.
 
 - **Multi-Tenant Franchise Console**: http://localhost:3003
 - **NestJS API Health & RLS Proof**: http://localhost:8087/health
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `JWT_SECRET` | none, required | Signs the sessions. A new value signs everybody out |
+| `DEMO` | `false` | Demo data, demo accounts and their buttons on the sign-in page |
+| `WEB_ORIGINS` | localhost with `WEB_PORT` (3003) | Web addresses that may call the API |
+| `TRUSTED_PROXY_HOPS` | `0` | Reverse proxies in front of the API. The sign-in limit (5 per minute for an address and account, 30 for an address) needs the real client address |
 
 Run test layers via `Makefile`:
 

@@ -8,7 +8,9 @@ interface AuthGateProps {
   onAuthenticated: (session: AuthSession) => void;
 }
 
-const DEMO_TENANTS = [
+// Only a build made for the demo carries these accounts; the bundler drops them from every other one.
+const DEMO_LOGIN = process.env.NEXT_PUBLIC_DEMO_LOGIN === "true";
+const DEMO_TENANTS = !DEMO_LOGIN ? [] : [
   {
     testId: "demo-login-hq",
     badge: "TIER 1 • HQ",
@@ -49,11 +51,11 @@ const DEMO_TENANTS = [
     email: "han01@chaincore.dev",
     password: "Store@2026",
   },
-] as const;
+];
 
 export default function AuthGate({ onAuthenticated }: AuthGateProps) {
-  const [email, setEmail] = useState("hq@chaincore.dev");
-  const [password, setPassword] = useState("HqAdmin@2026");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -97,33 +99,35 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
           </div>
         )}
 
-        <div>
-          <div className="mb-2.5 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-            1-Click Seeded Multi-Tenant Hierarchy Accounts
+        {DEMO_LOGIN && (
+          <div>
+            <div className="mb-2.5 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+              1-Click Seeded Multi-Tenant Hierarchy Accounts
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {DEMO_TENANTS.map((t) => (
+                <button
+                  key={t.testId}
+                  type="button"
+                  data-testid={t.testId}
+                  disabled={busy}
+                  onClick={() => doLogin(t.email, t.password)}
+                  className="rounded-xl border border-slate-800 bg-slate-950/75 p-3.5 text-left transition hover:border-fuchsia-500/60 hover:bg-slate-900 disabled:opacity-50"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="rounded bg-fuchsia-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-fuchsia-300">
+                      {t.badge}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">{t.email}</span>
+                  </div>
+                  <div className="mt-1.5 text-xs font-bold text-white">{t.label}</div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">{t.scope}</div>
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {DEMO_TENANTS.map((t) => (
-              <button
-                key={t.testId}
-                type="button"
-                data-testid={t.testId}
-                disabled={busy}
-                onClick={() => doLogin(t.email, t.password)}
-                className="rounded-xl border border-slate-800 bg-slate-950/75 p-3.5 text-left transition hover:border-fuchsia-500/60 hover:bg-slate-900 disabled:opacity-50"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="rounded bg-fuchsia-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-fuchsia-300">
-                    {t.badge}
-                  </span>
-                  <span className="font-mono text-[10px] text-slate-500">{t.email}</span>
-                </div>
-                <div className="mt-1.5 text-xs font-bold text-white">{t.label}</div>
-                <div className="mt-0.5 text-[11px] text-slate-400">{t.scope}</div>
-              </button>
-            ))}
-          </div>
-        </div>
+        )}
 
         <form
           onSubmit={(e) => {
@@ -139,6 +143,9 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <input
               type="email"
+              aria-label="Email"
+              autoComplete="username"
+              required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="Email"
@@ -146,6 +153,9 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
             />
             <input
               type="password"
+              aria-label="Password"
+              autoComplete="current-password"
+              required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Password"

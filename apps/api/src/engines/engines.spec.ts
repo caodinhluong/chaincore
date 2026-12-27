@@ -1,15 +1,22 @@
+import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
-  canSettleOrPayRoyalty,
+  canSettleRoyalty,
   extractBearerToken,
+  getJwtSecret,
   hashPassword,
   isHqRole,
+  needsRehash,
+  NO_USER_HASH,
   signJwt,
   verifyJwt,
   verifyPassword,
 } from './auth.engine';
 import { computeBomVariance } from './bom.engine';
 import { escapeCsvCell, exportBomVarianceCsv, exportRoyaltiesCsv } from './csv.engine';
+import { periodUpToNow, positiveInt, quantity, readBody, text } from './input.engine';
+import { LoginThrottle } from './login-throttle.engine';
+import { currentPeriod, isPeriod, previousPeriod } from './period.engine';
 import { computeRoyaltySettlement } from './royalty.engine';
 import { calculateSupplyOrder, canTransitionSupplyOrder } from './supply.engine';
 
@@ -70,31 +77,46 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
       expect(res.brandCompliant).toBe(false);
     });
 
-    it('defaults missing audits to theoretical consumption and marks low-variance store compliant', () => {
-      const res = computeBomVariance(
-        [
-          { menuItemId: 1, qtySold: 50 },
-          { menuItemId: 2, qtySold: 40 },
-        ],
-        recipes,
-        [{ ingredientId: 10, openingQty: 1000, receivedQty: 2500, closingQty: 440 }], // 3060 vs 3000 (+2%)
-      );
-
-      expect(res.brandCompliant).toBe(true);
-      expect(res.maxShrinkagePct).toBe(2);
-      expect(res.shrinkageAlertsCount).toBe(0);
-      const tea = res.rows.find((r) => r.ingredientCode === 'ING-TEA')!;
-      // 50*20 + 40*25 = 2000g theoretical, missing audit defaults to 2000g (0% variance)
-      expect(tea.theoreticalConsumed).toBe(2000);
-      expect(tea.actualConsumed).toBe(2000);
-      expect(tea.variancePct).toBe(0);
+    const count = (ingredientId: number, consumed: number) => ({
+      ingredientId,
+      openingQty: consumed,
+      receivedQty: 0,
+      closingQty: 0,
     });
 
-    it('handles zero POS sales cleanly without NaN division', () => {
-      const res = computeBomVariance([], recipes, []);
-      expect(res.totalTheoreticalCostVnd).toBe(0);
-      expect(res.brandCompliant).toBe(true);
-      expect(res.rows.every((r) => r.variancePct === 0)).toBe(true);
+    it('is compliant only when every recipe ingredient was counted', () => {
+      const sales = [
+        { menuItemId: 1, qtySold: 50 },
+        { menuItemId: 2, qtySold: 40 },
+      ];
+      const counted = computeBomVariance(sales, recipes, [count(10, 3060), count(11, 2000)]);
+      expect(counted.brandCompliant).toBe(true);
+      expect(counted.maxShrinkagePct).toBe(2);
+
+      const arrived = { ingredientId: 11, openingQty: 0, receivedQty: 500, closingQty: null };
+      for (const audits of [[count(10, 3060)], [count(10, 3060), arrived]]) {
+        const res = computeBomVariance(sales, recipes, audits);
+        expect(res.brandCompliant).toBe(false);
+        // Listed first, and without invented numbers.
+        expect(res.rows[0]).toMatchObject({
+          ingredientCode: 'ING-TEA',
+          theoreticalConsumed: 2000,
+          actualConsumed: null,
+          variancePct: null,
+          varianceCostVnd: null,
+          status: 'MISSING_AUDIT',
+        });
+        expect(res.totalVarianceCostVnd).toBe(60 * 120);
+      }
+      expect(computeBomVariance([], recipes, []).brandCompliant).toBe(false);
+    });
+
+    it('raises an alert for stock that disappears without any sale', () => {
+      const res = computeBomVariance([], recipes, [count(10, 95_000), count(11, 0)]);
+      expect(res.rows[0]).toMatchObject({ status: 'UNEXPECTED_USAGE', variancePct: null, varianceCostVnd: 11_400_000 });
+      expect(res.rows[1]).toMatchObject({ status: 'NORMAL', variancePct: 0 });
+      expect(res.shrinkageAlertsCount).toBe(1);
+      expect(res.brandCompliant).toBe(false);
     });
   });
 
@@ -133,13 +155,47 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
   });
 
   describe('Cryptographic Multi-Tenant Auth Engine (PBKDF2 + HS256 JWT)', () => {
-    it('hashes and verifies passwords with timing-safe PBKDF2-HMAC-SHA256', () => {
-      const hash = hashPassword('HqAdmin@2026');
-      expect(hash.startsWith('pbkdf2_sha256$10000$')).toBe(true);
-      expect(verifyPassword('HqAdmin@2026', hash)).toBe(true);
-      expect(verifyPassword('WrongPass', hash)).toBe(false);
-      expect(verifyPassword('HqAdmin@2026', 'invalid_format')).toBe(false);
-      expect(verifyPassword('HqAdmin@2026', 'pbkdf2_sha256$10$salt$abcd')).toBe(false);
+    it('hashes and verifies passwords with timing-safe PBKDF2-HMAC-SHA256', async () => {
+      const hash = await hashPassword('HqAdmin@2026');
+      expect(hash.startsWith('pbkdf2_sha256$600000$')).toBe(true);
+      expect(needsRehash(hash)).toBe(false);
+      expect(await verifyPassword('HqAdmin@2026', hash)).toBe(true);
+      expect(await verifyPassword('WrongPass', hash)).toBe(false);
+      expect(await verifyPassword('', NO_USER_HASH)).toBe(false);
+      expect(await verifyPassword('HqAdmin@2026', 'invalid_format')).toBe(false);
+      expect(await verifyPassword('HqAdmin@2026', 'pbkdf2_sha256$10$salt$abcd')).toBe(false);
+
+      // Made by an earlier release: still valid, to be replaced at the next sign-in.
+      const old = `pbkdf2_sha256$10000$salt$${crypto.pbkdf2Sync('pw', 'salt', 10_000, 32, 'sha256').toString('hex')}`;
+      expect(await verifyPassword('pw', old)).toBe(true);
+      expect(needsRehash(old)).toBe(true);
+    });
+
+    it('has no default secret and refuses the one that earlier releases published', () => {
+      const before = process.env.JWT_SECRET;
+      try {
+        for (const bad of ['', 'short', 'chaincore-v2-dev-jwt-secret-change-in-prod']) {
+          process.env.JWT_SECRET = bad;
+          expect(() => getJwtSecret()).toThrow(/JWT_SECRET/);
+        }
+        process.env.JWT_SECRET = 'x'.repeat(32);
+        expect(getJwtSecret()).toBe('x'.repeat(32));
+      } finally {
+        process.env.JWT_SECRET = before;
+      }
+    });
+
+    it('limits sign-in attempts per key and window', () => {
+      const throttle = new LoginThrottle();
+      for (let i = 0; i < 5; i++) expect(throttle.take('a', 5, 1000)).toBe(0);
+      expect(throttle.take('a', 5, 31_000)).toBe(30);
+      expect(throttle.take('b', 5, 31_000)).toBe(0);
+      expect(throttle.take('a', 5, 61_000)).toBe(0);
+      throttle.clear('a');
+      for (let i = 0; i < 5; i++) expect(throttle.take('a', 5, 61_000)).toBe(0);
+      // Many invented keys cannot grow the table without end.
+      for (let i = 0; i < 10_050; i++) throttle.take(`k${i}`, 5, 61_000);
+      expect((throttle as unknown as { attempts: Map<string, unknown> }).attempts.size).toBeLessThanOrEqual(10_000);
     });
 
     it('signs, verifies, and rejects tampered or expired HS256 tenant JWTs', () => {
@@ -184,9 +240,41 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
 
       expect(isHqRole('HQ')).toBe(true);
       expect(isHqRole('PARTNER')).toBe(false);
-      expect(canSettleOrPayRoyalty('HQ')).toBe(true);
-      expect(canSettleOrPayRoyalty('PARTNER')).toBe(true);
-      expect(canSettleOrPayRoyalty('STORE')).toBe(false);
+      expect(canSettleRoyalty('HQ')).toBe(true);
+      expect(canSettleRoyalty('PARTNER')).toBe(true);
+      expect(canSettleRoyalty('STORE')).toBe(false);
+    });
+  });
+
+  describe('Periods and request input', () => {
+    it('counts months in the business time zone', () => {
+      expect(currentPeriod(new Date('2026-12-31T16:59:00Z'))).toBe('2026-12');
+      expect(currentPeriod(new Date('2026-12-31T17:00:00Z'))).toBe('2027-01');
+      expect(previousPeriod('2027-01')).toBe('2026-12');
+      expect(previousPeriod('2026-12')).toBe('2026-11');
+      expect(['2026-12', '2026-13', '2026-00', 'abc', '2026-1', '2026-12\n', 202612].map(isPeriod)).toEqual([
+        true, false, false, false, false, false, false,
+      ]);
+    });
+
+    it('accepts months that have begun, by default the running one', () => {
+      const now = new Date('2026-12-27T00:00:00Z');
+      expect(periodUpToNow(undefined, now)).toBe('2026-12');
+      expect(periodUpToNow('2026-11', now)).toBe('2026-11');
+      for (const bad of ['2027-01', '2099-01', 'abc', '', ['2026-11', '2026-10']]) {
+        expect(() => periodUpToNow(bad, now)).toThrow();
+      }
+    });
+
+    it('refuses what the database could not store, and fields it does not know', () => {
+      expect(positiveInt({ n: 5 }, 'n')).toBe(5);
+      for (const n of [0, -1, 1.5, '5', NaN, 3e9, null, undefined]) expect(() => positiveInt({ n }, 'n')).toThrow(/n must/);
+      expect(quantity({ n: 0 }, 'n')).toBe(0);
+      for (const n of [-1, '5', Infinity, 1e12, null]) expect(() => quantity({ n }, 'n')).toThrow(/n must/);
+      expect(text({ t: '  ok ' }, 't', 1, 5)).toBe('ok');
+      for (const t of ['', 'too long', 7, 'a\0b']) expect(() => text({ t }, 't', 1, 5)).toThrow(/t must/);
+      expect(readBody({ a: 1 }, ['a'])).toEqual({ a: 1 });
+      for (const body of [null, 'x', [], { a: 1, partnerId: 2 }]) expect(() => readBody(body, ['a'])).toThrow();
     });
   });
 

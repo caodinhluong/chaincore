@@ -7,6 +7,7 @@ import {
   Get,
   Headers,
   HttpCode,
+  HttpException,
   Inject,
   NotFoundException,
   Param,
@@ -15,23 +16,30 @@ import {
   Post,
   Put,
   Query,
+  Req,
   Res,
   UnauthorizedException,
 } from '@nestjs/common';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import type { PoolClient } from 'pg';
-import { RlsDbService, TenantContext } from './db/rls.service';
+import { RlsDbService, TenantContext, SETTLED_EARLY_SQL } from './db/rls.service';
 import {
   AuthClaims,
-  canSettleOrPayRoyalty,
+  NO_USER_HASH,
+  canSettleRoyalty,
   extractBearerToken,
+  hashPassword,
   isHqRole,
+  needsRehash,
   signJwt,
   verifyJwt,
   verifyPassword,
 } from './engines/auth.engine';
 import { BomRecipeLine, computeBomVariance } from './engines/bom.engine';
 import { exportBomVarianceCsv, exportRoyaltiesCsv } from './engines/csv.engine';
+import { periodUpToNow, positiveInt, quantity, readBody, text } from './engines/input.engine';
+import { LoginThrottle } from './engines/login-throttle.engine';
+import { currentPeriod } from './engines/period.engine';
 import { computeRoyaltySettlement } from './engines/royalty.engine';
 import {
   calculateSupplyOrder,
@@ -42,16 +50,21 @@ import {
 import { SseEventService } from './events/sse.service';
 import { KafkaStreamService } from './kafka/kafka.service';
 
+/** One advisory lock per store: whoever settles a month holds it alone, whoever books into a month shares it. */
+const storeLockKey = (storeId: number) => 77000 + storeId;
+
 @Controller()
 export class AppController {
+  private readonly loginThrottle = new LoginThrottle();
+
   constructor(
     @Inject(RlsDbService) private readonly db: RlsDbService,
     @Inject(KafkaStreamService) private readonly kafka: KafkaStreamService,
     @Inject(SseEventService) private readonly sse: SseEventService,
   ) {}
 
-  private requireAuth(headers: Record<string, string | undefined>, queryToken?: string): AuthClaims {
-    const token = extractBearerToken(headers['authorization']) || (queryToken ? queryToken.trim() : null);
+  private requireAuth(headers: Record<string, string | undefined>, queryToken?: unknown): AuthClaims {
+    const token = extractBearerToken(headers['authorization']) || (typeof queryToken === 'string' ? queryToken.trim() : null);
     if (!token) {
       throw new UnauthorizedException('Missing Bearer JWT token');
     }
@@ -70,17 +83,30 @@ export class AppController {
     };
   }
 
-  private mapPgError(err: unknown): never {
-    const pgErr = err as { code?: string; message?: string };
-    if (pgErr?.code === '42501') {
-      throw new ForbiddenException(
-        'Cross-tenant access blocked by PostgreSQL FORCE Row-Level Security (SQLSTATE 42501)',
+  /** The store as the tenant sees it. Its partner always comes from here, never from the request. */
+  private async requireStore(client: PoolClient, storeId: number): Promise<{ partnerId: number; code: string }> {
+    const res = await client.query(`SELECT partner_id, code FROM stores WHERE id = $1`, [storeId]);
+    if (res.rows.length === 0) {
+      throw new NotFoundException(`Store ${storeId} not found or hidden by PostgreSQL RLS`);
+    }
+    return { partnerId: Number(res.rows[0].partner_id), code: res.rows[0].code };
+  }
+
+  /**
+   * An invoice is the result of the month's sales and counts, so neither may change underneath it.
+   * The shared lock keeps the month from being settled before the transaction ends.
+   */
+  private async requireOpenPeriod(client: PoolClient, storeId: number, period: string): Promise<void> {
+    await client.query(`SELECT pg_advisory_xact_lock_shared($1)`, [storeLockKey(storeId)]);
+    const res = await client.query(
+      `SELECT invoice_code FROM royalty_invoices WHERE store_id = $1 AND period_ym = $2 AND status <> 'VOIDED'`,
+      [storeId, period],
+    );
+    if (res.rows.length > 0) {
+      throw new ConflictException(
+        `Period ${period} is closed by invoice ${res.rows[0].invoice_code}. HQ has to void the invoice before anything can change`,
       );
     }
-    if (pgErr?.code === '23505') {
-      throw new ConflictException('Duplicate record violates uniqueness constraint');
-    }
-    throw err;
   }
 
   private async computeStoreAnalysis(client: PoolClient, storeId: number, period: string) {
@@ -94,7 +120,7 @@ export class AppController {
     }
 
     const salesRes = await client.query(
-      `SELECT menu_item_id, SUM(qty_sold)::int AS qty_sold, SUM(gross_vnd)::bigint AS gross_vnd, SUM(promo_discount_vnd)::bigint AS promo_vnd
+      `SELECT menu_item_id, SUM(qty_sold)::bigint AS qty_sold, SUM(gross_vnd)::bigint AS gross_vnd, SUM(promo_discount_vnd)::bigint AS promo_vnd
        FROM pos_sales WHERE store_id = $1 AND period_ym = $2 GROUP BY menu_item_id`,
       [storeId, period],
     );
@@ -124,7 +150,7 @@ export class AppController {
       ingredientId: Number(a.ingredient_id),
       openingQty: Number(a.opening_qty),
       receivedQty: Number(a.received_qty),
-      closingQty: Number(a.closing_qty),
+      closingQty: a.closing_qty === null ? null : Number(a.closing_qty),
     }));
 
     const explosion = computeBomVariance(
@@ -178,23 +204,38 @@ export class AppController {
 
   @Post('/v1/auth/login')
   @HttpCode(200)
-  async login(@Body() body: { email?: string; password?: string }) {
-    const email = (body?.email || '').trim().toLowerCase();
-    const password = body?.password || '';
-    if (!email || !password) {
+  async login(@Body() rawBody: unknown, @Req() req: Request) {
+    const body = readBody(rawBody, ['email', 'password']);
+    const email = text(body, 'email', 1, 254).toLowerCase();
+    const password = body.password;
+    if (typeof password !== 'string' || password.length === 0 || password.length > 1024) {
       throw new BadRequestException('Email and password are required');
+    }
+
+    // Per address against trying many accounts; then per account and address, so a stranger cannot lock somebody out.
+    const accountKey = `${req.ip} ${email}`;
+    const wait = this.loginThrottle.take(`${req.ip}`, 30) || this.loginThrottle.take(accountKey, 5);
+    if (wait > 0) {
+      req.res?.setHeader('Retry-After', String(wait));
+      throw new HttpException(`Too many sign-in attempts, please wait ${wait} seconds`, 429);
     }
 
     const res = await this.db.adminPool.query(
       `SELECT id, email, display_name, password_hash, role, partner_id, store_id FROM users WHERE LOWER(email) = $1`,
       [email],
     );
-    if (res.rows.length === 0) {
+    const u = res.rows[0];
+    const valid = await verifyPassword(password, u?.password_hash ?? NO_USER_HASH);
+    if (!u || !valid) {
       throw new UnauthorizedException('Invalid email or password');
     }
-    const u = res.rows[0];
-    if (!verifyPassword(password, u.password_hash)) {
-      throw new UnauthorizedException('Invalid email or password');
+    this.loginThrottle.clear(accountKey);
+    if (needsRehash(u.password_hash)) {
+      await this.db.adminPool.query(`UPDATE users SET password_hash = $2 WHERE id = $1 AND password_hash = $3`, [
+        u.id,
+        await hashPassword(password),
+        u.password_hash,
+      ]);
     }
 
     const userPayload = {
@@ -281,23 +322,24 @@ export class AppController {
 
   @Patch('/v1/catalog/bom')
   async updateBomRecipe(
-    @Body() body: { menuItemId: number; ingredientId: number; qtyPerUnit: number },
+    @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
     if (!isHqRole(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ can modify standardized BOM recipes');
     }
-    const qty = Number(body?.qtyPerUnit);
-    if (!body?.menuItemId || !body?.ingredientId || !Number.isFinite(qty) || qty <= 0) {
-      throw new BadRequestException('menuItemId, ingredientId, and positive qtyPerUnit are required');
-    }
+    const body = readBody(rawBody, ['menuItemId', 'ingredientId', 'qtyPerUnit']);
+    const menuItemId = positiveInt(body, 'menuItemId');
+    const ingredientId = positiveInt(body, 'ingredientId');
+    const qty = quantity(body, 'qtyPerUnit');
+    if (qty === 0) throw new BadRequestException('qtyPerUnit must be more than 0');
     const res = await this.db.withTenant(this.toTenant(claims), (client) =>
       client.query(
         `UPDATE bom_recipes SET qty_per_unit = $3
          WHERE menu_item_id = $1 AND ingredient_id = $2
          RETURNING *`,
-        [body.menuItemId, body.ingredientId, qty],
+        [menuItemId, ingredientId, qty],
       ),
     );
     if (res.rows.length === 0) {
@@ -309,22 +351,24 @@ export class AppController {
   @Get('/v1/stores/:storeId/bom-variance')
   async getBomVariance(
     @Param('storeId', ParseIntPipe) storeId: number,
-    @Query('period') period = '2026-12',
+    @Query('period') rawPeriod: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
     const tenant = this.toTenant(claims);
+    const period = periodUpToNow(rawPeriod);
     return this.db.withTenant(tenant, (client) => this.computeStoreAnalysis(client, storeId, period));
   }
 
   @Get('/v1/stores/:storeId/bom-variance/export.csv')
   async exportBomCsv(
     @Param('storeId', ParseIntPipe) storeId: number,
-    @Query('period') period = '2026-12',
+    @Query('period') rawPeriod: unknown,
     @Headers() headers: Record<string, string | undefined>,
     @Res() res: Response,
   ) {
     const claims = this.requireAuth(headers);
+    const period = periodUpToNow(rawPeriod);
     const analysis = await this.db.withTenant(this.toTenant(claims), (client) =>
       this.computeStoreAnalysis(client, storeId, period),
     );
@@ -339,258 +383,192 @@ export class AppController {
 
   @Post('/v1/pos-sales')
   async recordPosSale(
-    @Body()
-    body: {
-      partnerId?: number;
-      storeId: number;
-      periodYm?: string;
-      menuItemId: number;
-      qtySold: number;
-      promoDiscountVnd?: number;
-    },
+    @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
-    if (!body?.storeId || !body?.menuItemId || !body?.qtySold || body.qtySold <= 0) {
-      throw new BadRequestException('storeId, menuItemId, and positive qtySold are required');
-    }
+    const body = readBody(rawBody, ['storeId', 'periodYm', 'menuItemId', 'qtySold', 'promoDiscountVnd']);
+    const storeId = positiveInt(body, 'storeId');
+    const menuItemId = positiveInt(body, 'menuItemId');
+    const qtySold = positiveInt(body, 'qtySold');
+    const promo = body.promoDiscountVnd === undefined ? 0 : quantity(body, 'promoDiscountVnd');
+    if (!Number.isInteger(promo)) throw new BadRequestException('promoDiscountVnd must be a whole number');
+    const periodYm = periodUpToNow(body.periodYm);
 
-    const periodYm = body.periodYm || '2026-12';
-    try {
-      const inserted = await this.db.withTenant(tenant, async (client) => {
-        const menu = await client.query(`SELECT retail_price_vnd FROM menu_items WHERE id = $1`, [
-          body.menuItemId,
-        ]);
-        if (menu.rows.length === 0) {
-          throw new NotFoundException(`Menu item ${body.menuItemId} not found`);
-        }
-
-        let partnerId = body.partnerId;
-        if (!partnerId) {
-          const st = await client.query(`SELECT partner_id FROM stores WHERE id = $1`, [body.storeId]);
-          partnerId = st.rows.length > 0 ? Number(st.rows[0].partner_id) : (tenant.partnerId ?? 1);
-        }
-
-        const gross = Number(menu.rows[0].retail_price_vnd) * body.qtySold;
-        const promo = Math.max(0, Number(body.promoDiscountVnd || 0));
-
-        // PostgreSQL FORCE RLS WITH CHECK rejects cross-tenant writes with SQLSTATE 42501!
-        const res = await client.query(
-          `INSERT INTO pos_sales (partner_id, store_id, period_ym, menu_item_id, qty_sold, gross_vnd, promo_discount_vnd)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           RETURNING *`,
-          [partnerId, body.storeId, periodYm, body.menuItemId, body.qtySold, gross, promo],
-        );
-        return res.rows[0];
-      });
-
-      const transport = await this.kafka.publish(
-        'chaincore.pos.recorded',
-        `store-${body.storeId}`,
-        {
-          saleId: inserted.id,
-          partnerId: Number(inserted.partner_id),
-          storeId: Number(inserted.store_id),
-          menuItemId: body.menuItemId,
-          qtySold: body.qtySold,
-          grossVnd: Number(inserted.gross_vnd),
-          actor: claims.email,
-        },
-        { partnerId: Number(inserted.partner_id), storeId: Number(inserted.store_id) },
+    const inserted = await this.db.withTenant(this.toTenant(claims), async (client) => {
+      const store = await this.requireStore(client, storeId);
+      await this.requireOpenPeriod(client, storeId, periodYm);
+      const menu = await client.query(`SELECT retail_price_vnd FROM menu_items WHERE id = $1`, [menuItemId]);
+      if (menu.rows.length === 0) {
+        throw new NotFoundException(`Menu item ${menuItemId} not found`);
+      }
+      const res = await client.query(
+        `INSERT INTO pos_sales (partner_id, store_id, period_ym, menu_item_id, qty_sold, gross_vnd, promo_discount_vnd)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [store.partnerId, storeId, periodYm, menuItemId, qtySold, Number(menu.rows[0].retail_price_vnd) * qtySold, promo],
       );
+      return res.rows[0];
+    });
 
-      return { sale: inserted, eventTransport: transport };
-    } catch (err) {
-      this.mapPgError(err);
-    }
+    const scope = { partnerId: Number(inserted.partner_id), storeId };
+    const transport = await this.kafka.publish(
+      'chaincore.pos.recorded',
+      `store-${storeId}`,
+      {
+        saleId: inserted.id,
+        ...scope,
+        menuItemId,
+        qtySold,
+        grossVnd: Number(inserted.gross_vnd),
+        actor: claims.email,
+      },
+      scope,
+    );
+
+    return { sale: inserted, eventTransport: transport };
   }
 
   @Put('/v1/stores/:storeId/inventory-audits')
   async upsertInventoryAudit(
     @Param('storeId', ParseIntPipe) storeId: number,
-    @Body()
-    body: {
-      partnerId?: number;
-      periodYm?: string;
-      ingredientId: number;
-      openingQty: number;
-      receivedQty: number;
-      closingQty: number;
-    },
+    @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
-    const periodYm = body?.periodYm || '2026-12';
-    const opening = Number(body?.openingQty);
-    const received = Number(body?.receivedQty);
-    const closing = Number(body?.closingQty);
+    // Received goods are not part of a count: only a confirmed delivery changes them.
+    const body = readBody(rawBody, ['periodYm', 'ingredientId', 'openingQty', 'closingQty']);
+    const ingredientId = positiveInt(body, 'ingredientId');
+    const opening = quantity(body, 'openingQty');
+    const closing = quantity(body, 'closingQty');
+    const periodYm = periodUpToNow(body.periodYm);
 
-    if (
-      !body?.ingredientId ||
-      !Number.isFinite(opening) ||
-      !Number.isFinite(received) ||
-      !Number.isFinite(closing) ||
-      opening < 0 ||
-      received < 0 ||
-      closing < 0
-    ) {
-      throw new BadRequestException('ingredientId and non-negative opening/received/closing quantities are required');
-    }
-
-    try {
-      const result = await this.db.withTenant(tenant, async (client) => {
-        let partnerId = body.partnerId;
-        if (!partnerId) {
-          const st = await client.query(`SELECT partner_id FROM stores WHERE id = $1`, [storeId]);
-          partnerId = st.rows.length > 0 ? Number(st.rows[0].partner_id) : (tenant.partnerId ?? 1);
-        }
-
-        // PostgreSQL FORCE RLS WITH CHECK rejects cross-tenant writes with SQLSTATE 42501!
-        const auditRes = await client.query(
-          `INSERT INTO inventory_audits (partner_id, store_id, period_ym, ingredient_id, opening_qty, received_qty, closing_qty, audited_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-           ON CONFLICT (store_id, period_ym, ingredient_id)
-           DO UPDATE SET opening_qty = EXCLUDED.opening_qty,
-                         received_qty = EXCLUDED.received_qty,
-                         closing_qty = EXCLUDED.closing_qty,
-                         audited_at = NOW()
-           RETURNING *`,
-          [partnerId, storeId, periodYm, body.ingredientId, opening, received, closing],
-        );
-
-        const analysis = await this.computeStoreAnalysis(client, storeId, periodYm);
-        return { audit: auditRes.rows[0], analysis };
-      });
-
-      const partnerId = Number(result.audit.partner_id);
-      const transport = await this.kafka.publish(
-        'chaincore.audit.updated',
-        `store-${storeId}`,
-        {
-          storeId,
-          partnerId,
-          storeCode: result.analysis.store.code,
-          ingredientId: body.ingredientId,
-          brandCompliant: result.analysis.explosion.brandCompliant,
-          maxShrinkagePct: result.analysis.explosion.maxShrinkagePct,
-          actor: claims.email,
-        },
-        { partnerId, storeId },
+    const { audit, analysis } = await this.db.withTenant(this.toTenant(claims), async (client) => {
+      const store = await this.requireStore(client, storeId);
+      await this.requireOpenPeriod(client, storeId, periodYm);
+      const auditRes = await client.query(
+        `INSERT INTO inventory_audits (partner_id, store_id, period_ym, ingredient_id, opening_qty, received_qty, closing_qty, audited_at)
+         VALUES ($1, $2, $3, $4, $5, 0, $6, NOW())
+         ON CONFLICT (store_id, period_ym, ingredient_id)
+         DO UPDATE SET opening_qty = EXCLUDED.opening_qty,
+                       closing_qty = EXCLUDED.closing_qty,
+                       audited_at = NOW()
+         RETURNING *`,
+        [store.partnerId, storeId, periodYm, ingredientId, opening, closing],
       );
+      return { audit: auditRes.rows[0], analysis: await this.computeStoreAnalysis(client, storeId, periodYm) };
+    });
 
-      if (result.analysis.explosion.shrinkageAlertsCount > 0) {
-        await this.kafka.publish(
-          'chaincore.shrinkage.alert',
-          `store-${storeId}`,
-          {
-            storeId,
-            partnerId,
-            storeCode: result.analysis.store.code,
-            period: periodYm,
-            maxShrinkagePct: result.analysis.explosion.maxShrinkagePct,
-            alertsCount: result.analysis.explosion.shrinkageAlertsCount,
-          },
-          { partnerId, storeId },
-        );
-      }
-
-      return { ...result, eventTransport: transport };
-    } catch (err) {
-      this.mapPgError(err);
+    const { brandCompliant, maxShrinkagePct, shrinkageAlertsCount } = analysis.explosion;
+    const scope = { partnerId: Number(audit.partner_id), storeId };
+    const storeCode = analysis.store.code;
+    const transport = await this.kafka.publish(
+      'chaincore.audit.updated',
+      `store-${storeId}`,
+      { ...scope, storeCode, ingredientId, brandCompliant, maxShrinkagePct, actor: claims.email },
+      scope,
+    );
+    if (shrinkageAlertsCount > 0) {
+      await this.kafka.publish(
+        'chaincore.shrinkage.alert',
+        `store-${storeId}`,
+        { ...scope, storeCode, period: periodYm, maxShrinkagePct, alertsCount: shrinkageAlertsCount },
+        scope,
+      );
     }
+
+    return { audit, analysis, eventTransport: transport };
   }
 
   @Post('/v1/stores/:storeId/royalties/settle')
   async settleRoyalty(
     @Param('storeId', ParseIntPipe) storeId: number,
-    @Query('period') period = '2026-12',
+    @Query('period') rawPeriod: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
-    if (!canSettleOrPayRoyalty(claims.role)) {
+    if (!canSettleRoyalty(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ or Regional Partner can settle monthly royalties');
     }
     const tenant = this.toTenant(claims);
-
-    try {
-      const { invoice, storeCode, partnerId, brandCompliant, totalDueVnd } =
-        await this.db.withTenant(tenant, async (client) => {
-          // Serialize concurrent settle requests for the same store atomically
-          await client.query(`SELECT pg_advisory_xact_lock($1)`, [77000 + storeId]);
-
-          const analysis = await this.computeStoreAnalysis(client, storeId, period);
-          const existing = await client.query(
-            `SELECT id, invoice_code FROM royalty_invoices
-             WHERE store_id = $1 AND period_ym = $2 AND status <> 'VOIDED'`,
-            [storeId, period],
-          );
-          if (existing.rows.length > 0) {
-            throw new ConflictException(
-              `Active royalty invoice ${existing.rows[0].invoice_code} already exists for store ${analysis.store.code} (${period})`,
-            );
-          }
-
-          const seqRes = await client.query(`SELECT nextval('royalty_invoice_seq') AS seq`);
-          const code = `ROY-${analysis.store.code}-${period}-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
-          const r = analysis.royaltyPreview;
-
-          const res = await client.query(
-            `INSERT INTO royalty_invoices (
-              invoice_code, partner_id, store_id, period_ym, status, settled_by,
-              gross_sales_vnd, approved_promo_vnd, net_sales_vnd,
-              royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd,
-              brand_compliant, max_shrinkage_pct
-            )
-            VALUES ($1,$2,$3,$4,'ISSUED',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-            RETURNING *`,
-            [
-              code,
-              Number(analysis.store.partner_id),
-              storeId,
-              period,
-              claims.email,
-              r.grossSalesVnd,
-              r.approvedPromoVnd,
-              r.netSalesVnd,
-              r.royaltyFeeVnd,
-              r.marketingFundVnd,
-              r.complianceRebateVnd,
-              r.totalDueVnd,
-              analysis.explosion.brandCompliant,
-              analysis.explosion.maxShrinkagePct,
-            ],
-          );
-          return {
-            invoice: res.rows[0],
-            storeCode: analysis.store.code as string,
-            partnerId: Number(analysis.store.partner_id),
-            brandCompliant: analysis.explosion.brandCompliant,
-            totalDueVnd: r.totalDueVnd,
-          };
-        });
-
-      const transport = await this.kafka.publish(
-        'chaincore.royalty.settled',
-        invoice.invoice_code,
-        {
-          action: 'ISSUED',
-          invoiceCode: invoice.invoice_code,
-          partnerId,
-          storeId,
-          storeCode,
-          totalDueVnd,
-          brandCompliant,
-          actor: claims.email,
-        },
-        { partnerId, storeId },
-      );
-
-      return { invoice, eventTransport: transport };
-    } catch (err) {
-      this.mapPgError(err);
+    const period = periodUpToNow(rawPeriod);
+    if (rawPeriod === undefined || period === currentPeriod()) {
+      throw new BadRequestException('Only a month that has ended can be settled, for example ?period=2026-11');
     }
+
+    const { invoice, storeCode, partnerId, brandCompliant, totalDueVnd } =
+      await this.db.withTenant(tenant, async (client) => {
+        // Serialize concurrent settle requests for the same store atomically
+        await client.query(`SELECT pg_advisory_xact_lock($1)`, [storeLockKey(storeId)]);
+
+        const analysis = await this.computeStoreAnalysis(client, storeId, period);
+        const existing = await client.query(
+          `SELECT id, invoice_code FROM royalty_invoices
+           WHERE store_id = $1 AND period_ym = $2 AND status <> 'VOIDED'`,
+          [storeId, period],
+        );
+        if (existing.rows.length > 0) {
+          throw new ConflictException(
+            `Active royalty invoice ${existing.rows[0].invoice_code} already exists for store ${analysis.store.code} (${period})`,
+          );
+        }
+
+        const seqRes = await client.query(`SELECT nextval('royalty_invoice_seq') AS seq`);
+        const code = `ROY-${analysis.store.code}-${period}-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
+        const r = analysis.royaltyPreview;
+
+        const res = await client.query(
+          `INSERT INTO royalty_invoices (
+            invoice_code, partner_id, store_id, period_ym, status, settled_by,
+            gross_sales_vnd, approved_promo_vnd, net_sales_vnd,
+            royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd,
+            brand_compliant, max_shrinkage_pct
+          )
+          VALUES ($1,$2,$3,$4,'ISSUED',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+          RETURNING *`,
+          [
+            code,
+            Number(analysis.store.partner_id),
+            storeId,
+            period,
+            claims.email,
+            r.grossSalesVnd,
+            r.approvedPromoVnd,
+            r.netSalesVnd,
+            r.royaltyFeeVnd,
+            r.marketingFundVnd,
+            r.complianceRebateVnd,
+            r.totalDueVnd,
+            analysis.explosion.brandCompliant,
+            analysis.explosion.maxShrinkagePct,
+          ],
+        );
+        return {
+          invoice: res.rows[0],
+          storeCode: analysis.store.code as string,
+          partnerId: Number(analysis.store.partner_id),
+          brandCompliant: analysis.explosion.brandCompliant,
+          totalDueVnd: r.totalDueVnd,
+        };
+      });
+
+    const transport = await this.kafka.publish(
+      'chaincore.royalty.settled',
+      invoice.invoice_code,
+      {
+        action: 'ISSUED',
+        invoiceCode: invoice.invoice_code,
+        partnerId,
+        storeId,
+        storeCode,
+        totalDueVnd,
+        brandCompliant,
+        actor: claims.email,
+      },
+      { partnerId, storeId },
+    );
+
+    return { invoice, eventTransport: transport };
   }
 
   @Get('/v1/royalties')
@@ -600,7 +578,7 @@ export class AppController {
     return this.db.withTenant(tenant, async (client) => {
       // Zero WHERE clauses — PostgreSQL FORCE RLS filters strictly by tenant hierarchy!
       const res = await client.query(`
-        SELECT ri.*, s.code AS store_code, s.name AS store_name
+        SELECT ri.*, ${SETTLED_EARLY_SQL} AS settled_early, s.code AS store_code, s.name AS store_name
         FROM royalty_invoices ri
         JOIN stores s ON s.id = ri.store_id
         ORDER BY ri.settled_at DESC, ri.id DESC
@@ -637,8 +615,9 @@ export class AppController {
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
-    if (!canSettleOrPayRoyalty(claims.role)) {
-      throw new ForbiddenException('Only HQ or Regional Partner can mark royalty invoices paid');
+    // The one who is owed the money confirms that it has arrived.
+    if (!isHqRole(claims.role)) {
+      throw new ForbiddenException('Only Franchisor HQ can confirm that a royalty invoice has been paid');
     }
     const tenant = this.toTenant(claims);
 
@@ -655,7 +634,7 @@ export class AppController {
         throw new ConflictException(`Invoice ${inv.invoice_code} is already ${inv.status}`);
       }
       const res = await client.query(
-        `UPDATE royalty_invoices SET status = 'PAID', paid_at = NOW(), dispute_reason = NULL
+        `UPDATE royalty_invoices SET status = 'PAID', paid_at = NOW()
          WHERE id = $1 RETURNING *`,
         [id],
       );
@@ -683,14 +662,11 @@ export class AppController {
   @HttpCode(200)
   async disputeRoyaltyInvoice(
     @Param('id', ParseIntPipe) id: number,
-    @Body() body: { reason?: string },
+    @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
-    const reason = (body?.reason || '').trim();
-    if (reason.length < 3) {
-      throw new BadRequestException('A dispute reason (at least 3 characters) is required');
-    }
+    const reason = text(readBody(rawBody, ['reason']), 'reason', 3, 500);
 
     const updated = await this.db.withTenant(this.toTenant(claims), async (client) => {
       const lockRes = await client.query(
@@ -728,14 +704,15 @@ export class AppController {
 
     const updated = await this.db.withTenant(this.toTenant(claims), async (client) => {
       const lockRes = await client.query(
-        `SELECT * FROM royalty_invoices WHERE id = $1 FOR UPDATE`,
+        `SELECT *, ${SETTLED_EARLY_SQL} AS settled_early FROM royalty_invoices WHERE id = $1 FOR UPDATE`,
         [id],
       );
       if (lockRes.rows.length === 0) {
         throw new NotFoundException(`Royalty invoice ${id} not found`);
       }
       const inv = lockRes.rows[0];
-      if (inv.status === 'PAID' || inv.status === 'VOIDED') {
+      // A paid invoice is final, unless it closes a month that was still going on when it was made.
+      if (inv.status === 'VOIDED' || (inv.status === 'PAID' && !inv.settled_early)) {
         throw new ConflictException(`Cannot void invoice ${inv.invoice_code} with status ${inv.status}`);
       }
       const res = await client.query(
@@ -745,7 +722,16 @@ export class AppController {
       return res.rows[0];
     });
 
-    return { invoice: updated };
+    // The month is open again, which every console showing it has to learn.
+    const scope = { partnerId: Number(updated.partner_id), storeId: Number(updated.store_id) };
+    const transport = await this.kafka.publish(
+      'chaincore.royalty.settled',
+      updated.invoice_code,
+      { action: 'VOIDED', invoiceCode: updated.invoice_code, ...scope, actor: claims.email },
+      scope,
+    );
+
+    return { invoice: updated, eventTransport: transport };
   }
 
   @Get('/v1/supply-orders')
@@ -792,30 +778,30 @@ export class AppController {
 
   @Post('/v1/supply-orders')
   async createSupplyOrder(
-    @Body()
-    body: {
-      partnerId?: number;
-      storeId: number;
-      periodYm?: string;
-      notes?: string;
-      items: SupplyOrderLineInput[];
-    },
+    @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = this.requireAuth(headers);
     const tenant = this.toTenant(claims);
-    if (!body?.storeId || !Array.isArray(body?.items) || body.items.length === 0) {
-      throw new BadRequestException('storeId and non-empty items array are required');
+    const body = readBody(rawBody, ['storeId', 'periodYm', 'notes', 'items']);
+    const storeId = positiveInt(body, 'storeId');
+    const notes = text(body, 'notes', 0, 500);
+    const periodYm = periodUpToNow(body.periodYm);
+    if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 100) {
+      throw new BadRequestException('items must be a list of 1 to 100 lines');
     }
+    const items: SupplyOrderLineInput[] = body.items.map((raw) => {
+      const line = readBody(raw, ['ingredientId', 'qtyOrdered']);
+      return { ingredientId: positiveInt(line, 'ingredientId'), qtyOrdered: quantity(line, 'qtyOrdered') };
+    });
 
-    const periodYm = body.periodYm || '2026-12';
     const catalogRes = await this.db.appPool.query(
       `SELECT id, code, name, unit, unit_cost_vnd FROM ingredients ORDER BY id`,
     );
     let calculated;
     try {
       calculated = calculateSupplyOrder(
-        body.items,
+        items,
         catalogRes.rows.map((r) => ({
           id: Number(r.id),
           code: r.code,
@@ -828,47 +814,28 @@ export class AppController {
       throw new BadRequestException(err instanceof Error ? err.message : 'Invalid supply order');
     }
 
-    try {
-      const created = await this.db.withTenant(tenant, async (client) => {
-        let partnerId = body.partnerId;
-        if (!partnerId) {
-          const st = await client.query(`SELECT partner_id FROM stores WHERE id = $1`, [body.storeId]);
-          partnerId = st.rows.length > 0 ? Number(st.rows[0].partner_id) : (tenant.partnerId ?? 1);
-        }
-
-        const seqRes = await client.query(`SELECT nextval('supply_order_seq') AS seq`);
-        const orderCode = `SUP-2026-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
-
-        // PostgreSQL FORCE RLS WITH CHECK rejects cross-tenant writes with SQLSTATE 42501!
-        const orderRes = await client.query(
-          `INSERT INTO supply_orders (order_code, partner_id, store_id, period_ym, status, total_cost_vnd, notes, created_by)
-           VALUES ($1, $2, $3, $4, 'PENDING', $5, $6, $7)
-           RETURNING *`,
-          [
-            orderCode,
-            partnerId,
-            body.storeId,
-            periodYm,
-            calculated.totalCostVnd,
-            body.notes || null,
-            claims.email,
-          ],
+    const created = await this.db.withTenant(tenant, async (client) => {
+      const store = await this.requireStore(client, storeId);
+      const seqRes = await client.query(`SELECT nextval('supply_order_seq') AS seq`);
+      const orderCode = `SUP-${periodYm.slice(0, 4)}-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
+      const orderRes = await client.query(
+        `INSERT INTO supply_orders (order_code, partner_id, store_id, period_ym, status, total_cost_vnd, notes, created_by)
+         VALUES ($1, $2, $3, $4, 'PENDING', $5, $6, $7)
+         RETURNING *`,
+        [orderCode, store.partnerId, storeId, periodYm, calculated.totalCostVnd, notes || null, claims.email],
+      );
+      const order = orderRes.rows[0];
+      for (const line of calculated.lines) {
+        await client.query(
+          `INSERT INTO supply_order_items (supply_order_id, ingredient_id, qty_ordered, unit_cost_vnd, subtotal_vnd)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [order.id, line.ingredientId, line.qtyOrdered, line.unitCostVnd, line.subtotalVnd],
         );
-        const order = orderRes.rows[0];
-        for (const line of calculated.lines) {
-          await client.query(
-            `INSERT INTO supply_order_items (supply_order_id, ingredient_id, qty_ordered, unit_cost_vnd, subtotal_vnd)
-             VALUES ($1, $2, $3, $4, $5)`,
-            [order.id, line.ingredientId, line.qtyOrdered, line.unitCostVnd, line.subtotalVnd],
-          );
-        }
-        return { ...order, items: calculated.lines };
-      });
+      }
+      return { ...order, items: calculated.lines };
+    });
 
-      return { order: created };
-    } catch (err) {
-      this.mapPgError(err);
-    }
+    return { order: created };
   }
 
   @Post('/v1/supply-orders/:id/dispatch')
@@ -929,6 +896,11 @@ export class AppController {
         );
       }
 
+      // Goods count from the day they arrive: the month of the order may be over, with its stock counted.
+      const storeId = Number(current.store_id);
+      const period = currentPeriod();
+      await this.requireOpenPeriod(client, storeId, period);
+
       const itemsRes = await client.query(
         `SELECT ingredient_id, qty_ordered FROM supply_order_items
          WHERE supply_order_id = $1 ORDER BY ingredient_id ASC`,
@@ -938,14 +910,14 @@ export class AppController {
       for (const item of itemsRes.rows) {
         await client.query(
           `INSERT INTO inventory_audits (partner_id, store_id, period_ym, ingredient_id, opening_qty, received_qty, closing_qty, audited_at)
-           VALUES ($1, $2, $3, $4, 0, $5, 0, NOW())
+           VALUES ($1, $2, $3, $4, 0, $5, NULL, NOW())
            ON CONFLICT (store_id, period_ym, ingredient_id)
            DO UPDATE SET received_qty = inventory_audits.received_qty + EXCLUDED.received_qty,
                          audited_at = NOW()`,
           [
             Number(current.partner_id),
-            Number(current.store_id),
-            current.period_ym,
+            storeId,
+            period,
             Number(item.ingredient_id),
             Number(item.qty_ordered),
           ],
@@ -953,9 +925,9 @@ export class AppController {
       }
 
       const updRes = await client.query(
-        `UPDATE supply_orders SET status = 'DELIVERED', delivered_at = NOW()
+        `UPDATE supply_orders SET status = 'DELIVERED', delivered_at = NOW(), period_ym = $2
          WHERE id = $1 RETURNING *`,
-        [id],
+        [id, period],
       );
       return { order: updRes.rows[0], creditedLines: itemsRes.rows.length };
     });
@@ -996,7 +968,7 @@ export class AppController {
   @Get('/v1/events/stream')
   streamEvents(
     @Headers() headers: Record<string, string | undefined>,
-    @Query('token') token: string | undefined,
+    @Query('token') token: unknown,
     @Res() res: Response,
   ) {
     const claims = this.requireAuth(headers, token);

@@ -7,7 +7,7 @@
     "start": "node dist/main.js",
     "test": "vitest run src/engines/engines.spec.ts",
     "test:cov": "vitest run src/engines/engines.spec.ts --coverage",
-    "test:integration": "vitest run tests/integration.spec.ts",
+    "test:integration": "vitest run tests/integration.spec.ts tests/rules.spec.ts --no-file-parallelism",
     "test:stress": "vitest run tests/stress.spec.ts"
   },
   "dependencies": {
