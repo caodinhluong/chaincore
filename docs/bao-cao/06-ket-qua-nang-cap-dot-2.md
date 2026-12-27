@@ -24,6 +24,7 @@ Trước đợt này, Redpanda treo thì thao tác ghi treo theo quá 30 giây d
 | Khiếu nại hoá đơn, tạo đơn, xuất hàng không phát sự kiện | Đều phát, màn hình khác tự cập nhật |
 | Test tích hợp xoá sạch cơ sở dữ liệu đang dùng | Mỗi bộ test tự tạo và xoá cơ sở dữ liệu riêng |
 | Image API chạy bằng root, mang theo thư viện phát triển | Chạy bằng người dùng `node`, chỉ còn thư viện cần thiết |
+| Next.js 15.1.7 có lỗ hổng nghiêm trọng, gồm cả chạy mã từ xa trên máy chủ web | Next.js 15.5.31. `npm audit --omit=dev` không còn cảnh báo ở cả API và web |
 
 ## 3. Bằng chứng
 
@@ -75,6 +76,7 @@ Trước đợt này, Redpanda treo thì thao tác ghi treo theo quá 30 giây d
 | BOM có phiên bản (U2-7) | HQ đổi định mức thì phân tích tháng cũ hiển thị khác, hoá đơn đã chốt không đổi |
 | Cảnh báo thất thoát khi doanh số thay đổi (BUG-07) | Cảnh báo chỉ phát khi nộp kiểm kê |
 | Tách module API, thêm lint (U2-3, một phần U2-9) | `app.controller.ts` vẫn là một file lớn |
+| Nâng `vitest` lên bản 5 | Công cụ test còn cảnh báo bảo mật. Nó không có trong bản chạy thật |
 | Dọn `stream_events_log` | Bảng lớn dần, chưa có thời hạn lưu |
 
 RLS tin vào vai trò mà API đặt cho mỗi giao dịch. Nó chặn lỗi quên bộ lọc, không chặn được người chạy được SQL tuỳ ý bằng `chaincore_app`.
