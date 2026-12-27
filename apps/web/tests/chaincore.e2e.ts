@@ -201,5 +201,92 @@ test.describe.serial(
       await expect(store.getByRole("alert").first()).toContainText("Invalid email or password");
       await other.close();
     });
+
+    test("5. HQ adds an ingredient and a menu item with a recipe; a store sells it until HQ stops the sale", async ({
+      page,
+      browser,
+    }) => {
+      const tag = Date.now().toString(36).toUpperCase();
+      const [oat, latte] = [`ING-${tag}`, `MNU-${tag}`];
+      const fill = async (values: Record<string, string>) => {
+        for (const [name, value] of Object.entries(values)) await page.getByTestId(`field-${name}`).fill(value);
+      };
+
+      await page.goto("/");
+      await page.getByTestId("demo-login-hq").click();
+      await page.getByTestId("tab-catalog").click();
+
+      await page.getByTestId("btn-new-ingredients").click();
+      await fill({ code: oat, name: "Oat Milk", unit: "ml", unitCostVnd: "60" });
+      await page.getByTestId("btn-save-admin").click();
+      await expect(page.getByTestId(`row-${oat}`)).toContainText("In use");
+
+      await page.getByTestId("btn-new-menu-items").click();
+      await fill({ code: latte, name: "Oat Latte", category: "Milk Tea", retailPriceVnd: "70000" });
+      await page.getByTestId("btn-save-admin").click();
+      const recipe = page.getByTestId(`recipe-${latte}`);
+      await expect(recipe).toContainText("No recipe");
+
+      const change = page.getByTestId("form-change");
+      await page.getByTestId(`btn-new-line-${latte}`).click();
+      await page.getByTestId("field-ingredient").selectOption({ label: `${oat} (ml)` });
+      await fill({ value: "200" });
+      await page.getByTestId("btn-save-change").click();
+      await expect(recipe).toContainText("Oat Milk: 200 ml");
+
+      // The recipe of a new item has to be complete in its first month
+      await page.getByTestId(`btn-new-line-${latte}`).click();
+      await page.getByTestId("field-ingredient").selectOption({ label: "ING-TEA (g)" });
+      await fill({ value: "20" });
+      await page.getByTestId("btn-save-change").click();
+      await expect(change).toHaveCount(0);
+      await expect(recipe).toContainText("ING-TEA");
+      await expect(recipe).not.toContainText("From ");
+
+      // A change for next month is a plan, and this month keeps what it has
+      await page.getByTestId(`btn-line-${latte}-${oat}`).click();
+      await fill({ value: "180" });
+      await page.getByTestId("field-from").selectOption({ index: 1 });
+      await page.getByTestId("btn-save-change").click();
+      await expect(recipe).toContainText(/From \d{4}-\d{2}: \S+ Oat Milk: 180 ml/);
+      await expect(recipe).toContainText("Oat Milk: 200 ml");
+      await page.getByTestId(`btn-line-${latte}-${oat}`).click();
+      await expect(page.getByTestId("later-plan")).toContainText("stays");
+      await page.getByTestId("field-from").selectOption({ index: 1 });
+      await expect(page.getByTestId("later-plan")).toContainText("replaces");
+      await page.getByTestId(`btn-plan-${latte}-${oat}`).click();
+      await page.getByTestId("btn-withdraw-plan").click();
+      await expect(change).toHaveCount(0);
+      await expect(recipe).not.toContainText("180 ml");
+
+      const other = await browser.newContext();
+      const store = await other.newPage();
+      await store.goto("/");
+      await store.getByTestId("demo-login-store1").click();
+      await expect(store.getByTestId("tab-catalog")).toHaveCount(0);
+      await store.getByTestId("select-pos-item").selectOption({ label: `${latte} — Oat Latte` });
+      await store.getByTestId("input-pos-qty").fill("3");
+      await store.getByTestId("btn-record-pos").click();
+      await expect(store.getByTestId("status-banner")).toContainText("Recorded 3 POS");
+
+      // What is in a recipe has to stay orderable
+      await page.getByTestId(`btn-toggle-${oat}`).click();
+      await expect(page.getByTestId("catalog-error")).toContainText(latte);
+      await page.getByTestId(`btn-line-${latte}-price`).click();
+      await page.getByTestId("field-from").selectOption({ index: 0 });
+      await page.getByTestId("btn-end-line").click();
+      await expect(page.getByTestId(`row-${latte}`)).toContainText("Not sold");
+
+      // The store still has it selected: nothing else is sold in its place
+      await store.getByTestId("select-period").selectOption(ENDED);
+      await expect(store.getByTestId("select-pos-item")).toHaveValue("0");
+      await expect(store.getByTestId("btn-record-pos")).toBeDisabled();
+      await page.getByTestId(`btn-toggle-${oat}`).click();
+      await expect(page.getByTestId(`row-${oat}`)).toContainText("Not in use");
+      await store.reload();
+      await expect(store.getByTestId("select-pos-item").locator("option").first()).toBeAttached();
+      await expect(store.getByTestId("select-pos-item")).not.toContainText(latte);
+      await other.close();
+    });
   },
 );
