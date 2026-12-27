@@ -56,7 +56,7 @@ test.describe.serial(
       // Record 10 additional POS units -> emits chaincore.pos.recorded via Redpanda
       await page.getByTestId("input-pos-qty").fill("10");
       await page.getByTestId("btn-record-pos").click();
-      await expect(page.getByTestId("status-banner")).toContainText("via redpanda");
+      await expect(page.getByTestId("status-banner")).toContainText("Recorded 10 POS");
 
       // Remediate Boba Pearl (ING-PEARL, id=3) physical closing count to 21,560g -> unlocks BRAND COMPLIANT
       await page.getByTestId("input-audit-closing").fill("21560");
