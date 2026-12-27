@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Coins,
   Download,
+  KeyRound,
   PackageCheck,
   Radio,
   ShieldAlert,
@@ -15,10 +16,10 @@ import {
   Truck,
   Wrench,
 } from "lucide-react";
+import AdminPanel from "@/components/AdminPanel";
 import AuthGate from "@/components/AuthGate";
+import PasswordForm from "@/components/PasswordForm";
 import {
-  buildSseUrl,
-  clearSession,
   createSupplyOrder,
   deliverSupplyOrder,
   dispatchSupplyOrder,
@@ -33,8 +34,12 @@ import {
   fetchSupplyOrders,
   fmtVND,
   getStoredSession,
+  isOtherSession,
+  logout,
+  openEventStream,
   payRoyaltyInvoice,
   recordPosSale,
+  SESSION_ENDED,
   settleStoreRoyalty,
   upsertInventoryAudit,
   voidRoyaltyInvoice,
@@ -88,9 +93,11 @@ export default function ChainCoreConsole() {
   const [supplyQty, setSupplyQty] = useState<number>(1000);
   const [supplyNotes, setSupplyNotes] = useState<string>("Scheduled Central Kitchen restock");
 
-  const [tab, setTab] = useState<"bom" | "royalties" | "supply" | "events">("bom");
+  const [tab, setTab] = useState<"bom" | "royalties" | "supply" | "events" | "admin">("bom");
   const [sseState, setSseState] = useState<"CONNECTING" | "LIVE" | "OFFLINE">("OFFLINE");
   const [lastLiveTopic, setLastLiveTopic] = useState<string | null>(null);
+  const [passwordOpen, setPasswordOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
@@ -113,15 +120,13 @@ export default function ChainCoreConsole() {
     }
     fetchMe()
       .then((user) => setSession({ token: saved.token, user }))
-      .catch(() => {
-        clearSession();
-        setSession(null);
-      })
+      // An ended session is gone already. Without an answer from the API the next reload tries again.
+      .catch((e) => setNotice(e instanceof Error ? e.message : "Unable to reach ChainCore API"))
       .finally(() => setBooting(false));
   }, []);
 
   const refreshAll = useCallback(async () => {
-    if (!session) return;
+    if (!session || session.user.mustChangePassword) return;
     const seq = ++refreshSeqRef.current;
     try {
       const [stRes, catRes, royRes, supRes, evRes] = await Promise.all([
@@ -161,30 +166,32 @@ export default function ChainCoreConsole() {
   }, [session]);
 
   useEffect(() => {
-    if (!session) {
+    if (!session || session.user.mustChangePassword) {
       setSseState("OFFLINE");
       return;
     }
     setSseState("CONNECTING");
-    const es = new EventSource(buildSseUrl(session.token));
-    es.addEventListener("connected", () => setSseState("LIVE"));
-    es.addEventListener("chaincore_event", (ev) => {
-      setSseState("LIVE");
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        if (parsed?.topic) setLastLiveTopic(`Live Kafka Event: ${parsed.topic}`);
-      } catch {
-        // ignore
-      }
-      if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
-      sseTimerRef.current = setTimeout(() => {
-        refreshAll();
-      }, 150);
+    const close = openEventStream(session.token, {
+      message: ({ event, data }) => {
+        setSseState("LIVE");
+        if (event === "chaincore_event") {
+          try {
+            setLastLiveTopic(`Live Kafka Event: ${JSON.parse(data).topic}`);
+          } catch {
+            // ignore
+          }
+        }
+        // Also after connecting: events may have passed while the stream was down.
+        if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
+        sseTimerRef.current = setTimeout(() => {
+          refreshAll();
+        }, 150);
+      },
+      offline: () => setSseState("OFFLINE"),
     });
-    es.onerror = () => setSseState("OFFLINE");
     return () => {
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
-      es.close();
+      close();
     };
   }, [session, refreshAll]);
 
@@ -193,7 +200,7 @@ export default function ChainCoreConsole() {
   }, [session, refreshAll]);
 
   useEffect(() => {
-    if (!session || !selectedStoreId) return;
+    if (!session || session.user.mustChangePassword || !selectedStoreId) return;
     let current = true;
     setBom(null);
     fetchBomVariance(selectedStoreId, period)
@@ -213,9 +220,11 @@ export default function ChainCoreConsole() {
     setAuditClosing(auditRow?.closingQty ?? 0);
   }, [selectedStoreId, period, auditIngId, auditRow?.openingQty, auditRow?.closingQty]);
 
-  const handleLogout = () => {
-    clearSession();
+  const forgetSession = useCallback(() => {
+    refreshSeqRef.current++; // answers on their way belong to the old session
     setSession(null);
+    setTab("bom");
+    setPasswordOpen(false);
     setRlsProof(null);
     setStores([]);
     setSelectedStoreId(null);
@@ -226,6 +235,34 @@ export default function ChainCoreConsole() {
     setBanner(null);
     setLastLiveTopic(null);
     setPeriod(currentPeriod());
+  }, []);
+
+  const token = session?.token;
+  useEffect(() => {
+    const ended = () => {
+      forgetSession();
+      setNotice("Your session has ended. Please sign in again.");
+    };
+    const stored = (e: StorageEvent) => {
+      if (token && isOtherSession(e, token)) ended();
+    };
+    window.addEventListener(SESSION_ENDED, ended);
+    window.addEventListener("storage", stored);
+    return () => {
+      window.removeEventListener(SESSION_ENDED, ended);
+      window.removeEventListener("storage", stored);
+    };
+  }, [forgetSession, token]);
+
+  const handleLogout = () => {
+    void logout();
+    forgetSession();
+  };
+
+  const handlePasswordChanged = () => {
+    setPasswordOpen(false);
+    setSession((s) => s && { ...s, user: { ...s.user, mustChangePassword: false } });
+    setBanner({ kind: "ok", text: "Password changed. All other sessions of this account have ended." });
   };
 
   const handleCrossTenantProbe = async () => {
@@ -444,7 +481,24 @@ export default function ChainCoreConsole() {
   }
 
   if (!session) {
-    return <AuthGate onAuthenticated={(s) => setSession(s)} />;
+    return (
+      <AuthGate
+        notice={notice}
+        onAuthenticated={(s) => {
+          setNotice(null);
+          setBanner(null);
+          setSession(s);
+        }}
+      />
+    );
+  }
+
+  if (session.user.mustChangePassword) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 px-4 text-slate-100">
+        <PasswordForm forced email={session.user.email} onDone={handlePasswordChanged} onCancel={handleLogout} />
+      </div>
+    );
   }
 
   return (
@@ -501,11 +555,20 @@ export default function ChainCoreConsole() {
             )}
             <button
               type="button"
+              data-testid="btn-change-password"
+              onClick={() => setPasswordOpen((open) => !open)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Password
+            </button>
+            <button
+              type="button"
               data-testid="logout-btn"
               onClick={handleLogout}
               className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
             >
-              Switch Tenant
+              Sign out
             </button>
           </div>
         </div>
@@ -555,7 +618,15 @@ export default function ChainCoreConsole() {
           </div>
         )}
 
-        {/* 4-Tab Bar + CSV Exports */}
+        {passwordOpen && (
+          <PasswordForm
+            email={session.user.email}
+            onDone={handlePasswordChanged}
+            onCancel={() => setPasswordOpen(false)}
+          />
+        )}
+
+        {/* Tab Bar + CSV Exports */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3 text-xs">
           <div className="flex flex-wrap gap-2">
             <button
@@ -606,6 +677,18 @@ export default function ChainCoreConsole() {
             >
               Redpanda Event Stream ({events.length})
             </button>
+            {isHq && (
+              <button
+                type="button"
+                data-testid="tab-admin"
+                onClick={() => setTab("admin")}
+                className={`rounded-lg px-3.5 py-2 font-semibold transition ${
+                  tab === "admin" ? "bg-fuchsia-600 text-white" : "bg-slate-900 text-slate-300 hover:bg-slate-800"
+                }`}
+              >
+                Administration
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1214,6 +1297,8 @@ export default function ChainCoreConsole() {
             )}
           </div>
         )}
+
+        {tab === "admin" && isHq && <AdminPanel ownId={session.user.id} onChanged={refreshAll} />}
       </main>
     </div>
   );

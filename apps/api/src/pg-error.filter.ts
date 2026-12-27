@@ -42,6 +42,7 @@ export function toHttpException(err: unknown): unknown {
     case '22P02': // invalid text for the type
     case '23514': // CHECK constraint
       return new BadRequestException('A value is not valid for its field');
+    case '40P01': // deadlock
     case '55P03': // lock timeout
     case '57014': // statement timeout
       return new ServiceUnavailableException('The database is busy, please try again');

@@ -9,6 +9,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`Migration failed: ${err instanceof Error ? err.message : err}`);
+  const detail = (err as { detail?: string }).detail;
+  console.error(`Migration failed: ${err instanceof Error ? err.message : err}${detail ? ` (${detail})` : ''}`);
   process.exit(1);
 });

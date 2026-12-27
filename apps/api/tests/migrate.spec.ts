@@ -69,7 +69,12 @@ describe('Migrations and the rights of the API role', () => {
       );
     const denied = [
       `SELECT password_hash FROM users`,
-      `UPDATE users SET role = 'HQ'`,
+      `UPDATE users SET email = 'x'`,
+      `DELETE FROM users`,
+      `SELECT id FROM sessions`,
+      `INSERT INTO sessions (user_id, expires_at) VALUES (1, NOW())`,
+      `DELETE FROM partners`,
+      `DELETE FROM stores`,
       `DELETE FROM royalty_invoices`,
       `UPDATE royalty_invoices SET total_due_vnd = 0`,
       `DELETE FROM pos_sales`,
@@ -85,8 +90,33 @@ describe('Migrations and the rights of the API role', () => {
     for (const sql of denied) expect(await run(sql), sql).toBe('42501');
     expect(await run(`SELECT * FROM auth_find_user('SAIGON@chaincore.dev')`)).toBe(1);
     expect(await run(`SELECT * FROM auth_find_user('%')`)).toBe(0);
-    const helper = await db.admin.query(`SELECT has_function_privilege('public', 'auth_find_user(text)', 'EXECUTE') AS open`);
-    expect(helper.rows[0].open).toBe(false);
+    const helpers = await db.admin.query(
+      `SELECT proname, has_function_privilege('public', oid, 'EXECUTE') AS open FROM pg_proc WHERE proname LIKE 'auth\\_%'`,
+    );
+    expect(helpers.rows.length).toBeGreaterThanOrEqual(7);
+    expect(helpers.rows.filter((f) => f.open)).toEqual([]);
+  });
+
+  it('lets only HQ see accounts and write partners, stores and accounts', async () => {
+    const as = (role: 'HQ' | 'PARTNER' | 'STORE', sql: string) =>
+      api.withTenant({ role, partnerId: role === 'HQ' ? null : 1, storeId: role === 'STORE' ? 1 : null }, (c) => c.query(sql)).then(
+        (res) => res.rowCount,
+        (err) => err.code,
+      );
+    for (const role of ['PARTNER', 'STORE'] as const) {
+      expect(await as(role, `SELECT id FROM users`)).toBe(0);
+      expect(await as(role, `UPDATE users SET role = 'HQ', partner_id = NULL, store_id = NULL`)).toBe(0);
+      expect(await as(role, `DELETE FROM sessions`)).toBe(0);
+      expect(await as(role, `UPDATE partners SET royalty_rate = 0`)).toBe(0);
+      expect(await as(role, `UPDATE stores SET name = 'x'`)).toBe(0);
+      expect(await as(role, `INSERT INTO stores (partner_id, code, name, city, manager_name) VALUES (1, 'X', 'x', 'x', 'x')`)).toBe('42501');
+      expect(
+        await as(role, `INSERT INTO users (email, display_name, password_hash, role) VALUES ('x@x', 'x', 'x', 'HQ')`),
+      ).toBe('42501');
+    }
+    expect(await as('HQ', `UPDATE stores SET name = name`)).toBe(3);
+    // A connection that was given no tenant sees nothing either.
+    expect((await api.appPool.query(`SELECT id FROM users`)).rowCount).toBe(0);
   });
 
   it('shows the lines of a supply order only to those who see the order', async () => {
@@ -137,6 +167,9 @@ describe('Migrations and the rights of the API role', () => {
        VALUES ('ROY-ODD', 1, 1, 'abc', 'x', 0, 0, 0, 5000000, 0, 0, 5000000, true, 0)`,
     );
     await admin.query(`UPDATE supply_orders SET period_ym = 'abc'`);
+    // Accounts were written by hand: one of a store under the wrong partner, one of a partner without any.
+    await admin.query(`UPDATE users SET partner_id = 1 WHERE email = 'han01@chaincore.dev'`);
+    await admin.query(`UPDATE users SET partner_id = NULL WHERE email = 'saigon@chaincore.dev'`);
     const before = (await admin.query('SELECT COUNT(*)::int AS n FROM pos_sales')).rows[0].n;
 
     const warnings: string[] = [];
@@ -147,6 +180,10 @@ describe('Migrations and the rights of the API role', () => {
     expect((await admin.query(`SELECT period_ym FROM supply_orders`)).rows[0].period_ym).toBe(OPEN);
     const uncounted = await admin.query(`SELECT COUNT(*)::int AS n FROM inventory_audits WHERE closing_qty IS NULL`);
     expect(uncounted.rows[0].n).toBe(1);
+    expect(warnings.join('\n')).toContain('disabled until HQ gives them one: saigon@chaincore.dev');
+    const repaired = await admin.query(`SELECT email, partner_id, disabled_at IS NOT NULL AS off FROM users ORDER BY id`);
+    expect(repaired.rows.filter((u) => u.off).map((u) => u.email)).toEqual(['saigon@chaincore.dev']);
+    expect(repaired.rows.find((u) => u.email === 'han01@chaincore.dev').partner_id).toBe(2);
 
     const upgraded = await connectApi(old.appUrl);
     // HQ can still get rid of an invoice for a month that does not exist.
@@ -154,6 +191,6 @@ describe('Migrations and the rights of the API role', () => {
       c.query(`UPDATE royalty_invoices SET status = 'VOIDED' WHERE invoice_code = 'ROY-ODD'`),
     );
     // The wide rights of the earlier release are gone.
-    await expect(upgraded.appPool.query('SELECT 1 FROM users')).rejects.toMatchObject({ code: '42501' });
+    await expect(upgraded.appPool.query('SELECT password_hash FROM users')).rejects.toMatchObject({ code: '42501' });
   });
 });

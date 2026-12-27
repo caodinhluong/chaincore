@@ -90,6 +90,7 @@ export async function startApp(group: string) {
   return {
     ...started,
     admin,
+    adminUrl: database.adminUrl,
     db: started.app.get(RlsDbService),
     async stop() {
       await started.app.close();

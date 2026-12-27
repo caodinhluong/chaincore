@@ -1,11 +1,14 @@
 import { Inject, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import type { Response } from 'express';
 import type { PoolClient } from 'pg';
+import { toTenant } from '../auth.service';
 import { RlsDbService, SYSTEM, type TenantContext } from '../db/rls.service';
+import type { AuthClaims } from '../engines/auth.engine';
 import { EVENT_CHANNEL } from '../kafka/kafka.service';
 
 interface SseClient {
   id: number;
+  sid: string;
   tenant: TenantContext;
   res: Response;
   heartbeat: NodeJS.Timeout;
@@ -17,6 +20,7 @@ export class SseEventService implements OnApplicationBootstrap, OnModuleDestroy 
   private nextId = 1;
   private clients = new Map<number, SseClient>();
   private closing = false;
+  private sessionCheck: NodeJS.Timeout | null = null;
   private listener: PoolClient | null = null;
   private lastId: number | null = null;
   private forwarding: Promise<void> = Promise.resolve();
@@ -25,6 +29,29 @@ export class SseEventService implements OnApplicationBootstrap, OnModuleDestroy 
 
   onApplicationBootstrap() {
     void this.listen();
+    this.sessionCheck = setInterval(() => void this.dropEndedSessions(), 10_000);
+  }
+
+  /** A stream outlives the request that opened it, so it has to be closed when its session ends. */
+  private async dropEndedSessions(): Promise<void> {
+    // A stream opened while the query runs is not part of its answer.
+    const streams = [...this.clients.values()];
+    if (streams.length === 0) return;
+    try {
+      const { rows } = await this.db.appPool.query(`SELECT auth_live_sessions($1) AS sid`, [
+        [...new Set(streams.map((c) => c.sid))],
+      ]);
+      const live = new Set(rows.map((r) => r.sid));
+      for (const c of streams) {
+        if (live.has(c.sid)) continue;
+        // Taken out first: a client that does not read stays connected, and writing after the end is an error.
+        this.removeClient(c.id);
+        c.res.end();
+        setTimeout(() => c.res.destroy(), 5_000).unref();
+      }
+    } catch (err) {
+      this.logger.warn(`Sessions of live streams were not checked: ${err instanceof Error ? err.message : err}`);
+    }
   }
 
   /** Every API instance hears of every logged event, whichever instance logged it. */
@@ -78,7 +105,8 @@ export class SseEventService implements OnApplicationBootstrap, OnModuleDestroy 
       .catch((err) => this.logger.warn(`An event did not reach the live streams: ${err.message}`));
   }
 
-  subscribe(tenant: TenantContext, res: Response): void {
+  subscribe(claims: AuthClaims, res: Response): void {
+    const tenant = toTenant(claims);
     if (this.closing) {
       // A stream opened while the server shuts down would keep it from ending.
       res.status(503).end();
@@ -108,8 +136,10 @@ export class SseEventService implements OnApplicationBootstrap, OnModuleDestroy 
       }
     }, 15_000);
 
-    this.clients.set(id, { id, tenant, res, heartbeat });
+    this.clients.set(id, { id, sid: claims.sid, tenant, res, heartbeat });
     res.on('close', () => this.removeClient(id));
+    // Without a listener the error of one stream would end the process.
+    res.on('error', () => this.removeClient(id));
   }
 
   private removeClient(id: number): void {
@@ -154,6 +184,7 @@ export class SseEventService implements OnApplicationBootstrap, OnModuleDestroy 
 
   onModuleDestroy(): void {
     this.closing = true;
+    if (this.sessionCheck) clearInterval(this.sessionCheck);
     this.listener?.release(true); // ends the connection and with it listen()
     this.listener = null;
     for (const id of Array.from(this.clients.keys())) {

@@ -1,4 +1,4 @@
-.PHONY: env up demo down logs test-unit test-web test-integration test-stress test-e2e test-all
+.PHONY: env up demo admin down logs test-unit test-web test-integration test-stress test-e2e test-all
 
 # Creates .env and fills in the private values that are missing. The JWT secret of earlier releases was public, so it is replaced.
 env:
@@ -15,6 +15,10 @@ up: env
 # The same with demo data and one-click demo accounts.
 demo: env
 	DEMO=true docker compose up --build -d
+
+# The first HQ account, or a new password for one that is locked out: make admin EMAIL=you@example.com
+admin: env
+	@docker compose run --rm migrate node dist/create-admin.js "$(EMAIL)"
 
 down:
 	docker compose down -v

@@ -46,6 +46,53 @@ export function text(body: Body, field: string, min: number, max: number): strin
   return trimmed;
 }
 
+/** The code of a partner or store. It becomes part of invoice numbers and file names. */
+export function code(body: Body, field: string): string {
+  const value = text(body, field, 2, 20).toUpperCase();
+  if (!/^[A-Z0-9]+(-[A-Z0-9]+)*$/.test(value)) {
+    throw new BadRequestException(`${field} may contain letters, digits and single hyphens`);
+  }
+  return value;
+}
+
+export function email(body: Body, field: string): string {
+  const value = text(body, field, 3, 254).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+$/.test(value)) throw new BadRequestException(`${field} must be an email address`);
+  return value;
+}
+
+/** A share such as 0.06 for 6 %. */
+export function rate(body: Body, field: string): number {
+  const value = quantity(body, field);
+  if (value > 0.5) throw new BadRequestException(`${field} must be a share from 0 to 0.5, for example 0.06 for 6%`);
+  return value;
+}
+
+export function wholeAmount(body: Body, field: string): number {
+  const value = quantity(body, field);
+  if (!Number.isInteger(value)) throw new BadRequestException(`${field} must be a whole number`);
+  return value;
+}
+
+/** A password as typed. Never trimmed, and never part of an error message. */
+export function secret(body: Body, field: string): string {
+  const value = body[field];
+  if (typeof value !== 'string' || value.length === 0 || value.length > 1024) {
+    throw new BadRequestException(`${field} is required`);
+  }
+  return value;
+}
+
+export function newPassword(body: Body, field: string, email: string): string {
+  const value = secret(body, field);
+  if (value.length < 12) throw new BadRequestException(`${field} must have at least 12 characters`);
+  const name = email.split('@')[0];
+  if ((name.length > 3 && value.toLowerCase().includes(name)) || new Set(value).size < 5) {
+    throw new BadRequestException(`${field} is too easy to guess`);
+  }
+  return value;
+}
+
 /** A month that has begun, by default the current one. Nothing can be sold, counted or billed in the future. */
 export function periodUpToNow(value: unknown, now: Date = new Date()): string {
   const current = currentPeriod(now);

@@ -1,15 +1,18 @@
 import { Inject, type MiddlewareConsumer, Module, type NestModule, type OnModuleDestroy } from '@nestjs/common';
 import { APP_FILTER, HttpAdapterHost } from '@nestjs/core';
 import type { NextFunction, Request, Response } from 'express';
+import { AdminController } from './admin.controller';
 import { AppController } from './app.controller';
+import { AuthController } from './auth.controller';
+import { AuthService } from './auth.service';
 import { RlsDbService } from './db/rls.service';
 import { SseEventService } from './events/sse.service';
 import { KafkaStreamService } from './kafka/kafka.service';
 import { PgErrorFilter } from './pg-error.filter';
 
 @Module({
-  controllers: [AppController],
-  providers: [RlsDbService, SseEventService, KafkaStreamService, { provide: APP_FILTER, useClass: PgErrorFilter }],
+  controllers: [AuthController, AppController, AdminController],
+  providers: [RlsDbService, AuthService, SseEventService, KafkaStreamService, { provide: APP_FILTER, useClass: PgErrorFilter }],
 })
 export class AppModule implements NestModule, OnModuleDestroy {
   private stopping = false;

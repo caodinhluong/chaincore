@@ -5,6 +5,8 @@ import { Building2, KeyRound, ShieldCheck } from "lucide-react";
 import { login, type AuthSession } from "@/lib/api";
 
 interface AuthGateProps {
+  /** Why the visitor has to sign in again. */
+  notice?: string | null;
   onAuthenticated: (session: AuthSession) => void;
 }
 
@@ -53,7 +55,7 @@ const DEMO_TENANTS = !DEMO_LOGIN ? [] : [
   },
 ];
 
-export default function AuthGate({ onAuthenticated }: AuthGateProps) {
+export default function AuthGate({ notice, onAuthenticated }: AuthGateProps) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -87,14 +89,23 @@ export default function AuthGate({ onAuthenticated }: AuthGateProps) {
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Sign in as any tenant tier — your verified JWT claims bind{" "}
+              Sign in as any tenant tier — your session binds{" "}
               <code>SET LOCAL app.tenant_role</code> on <code>chaincore_app (NOSUPERUSER)</code>.
             </p>
           </div>
         </div>
 
+        {notice && !error && (
+          <div
+            data-testid="auth-notice"
+            className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs font-medium text-amber-200"
+          >
+            {notice}
+          </div>
+        )}
+
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs font-medium text-rose-200">
+          <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs font-medium text-rose-200">
             {error}
           </div>
         )}
