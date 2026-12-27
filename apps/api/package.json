@@ -4,10 +4,11 @@
   "private": true,
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "migrate": "node dist/migrate.js",
     "start": "node dist/main.js",
     "test": "vitest run src/engines/engines.spec.ts",
     "test:cov": "vitest run src/engines/engines.spec.ts --coverage",
-    "test:integration": "vitest run tests/integration.spec.ts tests/rules.spec.ts --no-file-parallelism",
+    "test:integration": "vitest run tests/integration.spec.ts tests/rules.spec.ts tests/migrate.spec.ts tests/outbox.spec.ts",
     "test:stress": "vitest run tests/stress.spec.ts"
   },
   "dependencies": {

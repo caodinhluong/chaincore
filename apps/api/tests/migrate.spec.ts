@@ -1,0 +1,159 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Client } from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { seedDemoData } from '../src/db/demo-data';
+import { migrate, migrationFiles } from '../src/db/migrate';
+import { RlsDbService, SYSTEM } from '../src/db/rls.service';
+import { createDatabase, OPEN, silent } from './support';
+
+describe('Migrations and the rights of the API role', () => {
+  const cleanup: Array<() => Promise<unknown>> = [];
+
+  async function database(group: string) {
+    const db = await createDatabase(group);
+    const admin = new Client({ connectionString: db.adminUrl });
+    admin.on('error', () => {});
+    await admin.connect();
+    cleanup.push(() => admin.end().then(db.drop));
+    return { ...db, admin };
+  }
+
+  async function connectApi(appUrl: string) {
+    process.env.APP_DATABASE_URL = appUrl;
+    const service = new RlsDbService();
+    process.env.APP_DATABASE_URL = saved;
+    cleanup.unshift(() => service.onApplicationShutdown());
+    return service;
+  }
+
+  const saved = process.env.APP_DATABASE_URL;
+  let db: Awaited<ReturnType<typeof database>>;
+  let api: RlsDbService;
+
+  beforeAll(async () => {
+    db = await database('migrate');
+    await migrate(db, silent);
+  });
+
+  afterAll(async () => {
+    process.env.APP_DATABASE_URL = saved;
+    for (const step of cleanup) await step();
+  });
+
+  it('creates no accounts by itself, and several runs at once do the work once', async () => {
+    const count = async () => (await db.admin.query('SELECT COUNT(*)::int AS n FROM users')).rows[0].n;
+    expect(await count()).toBe(0);
+    await Promise.all([1, 2, 3].map(() => migrate({ ...db, seedDemo: true }, silent)));
+    expect(await count()).toBe(5);
+    const applied = await db.admin.query('SELECT name FROM schema_migrations ORDER BY name');
+    expect(applied.rows.map((r) => r.name)).toEqual(migrationFiles());
+
+    // A deleted demo account does not come back.
+    await db.admin.query(`DELETE FROM users WHERE email = 'hq@chaincore.dev'`);
+    await migrate({ ...db, seedDemo: true }, silent);
+    expect(await count()).toBe(4);
+
+    const warnings: string[] = [];
+    await migrate(db, { log: () => {}, warn: (m) => warnings.push(m) });
+    expect(warnings.join()).toContain('saigon@chaincore.dev');
+  });
+
+  it('gives the API role only what the API uses', async () => {
+    api = await connectApi(db.appUrl);
+    await api.onModuleInit();
+    const run = (sql: string) =>
+      api.withTenant(SYSTEM, (c) => c.query(sql)).then(
+        (res) => res.rowCount,
+        (err) => err.code,
+      );
+    const denied = [
+      `SELECT password_hash FROM users`,
+      `UPDATE users SET role = 'HQ'`,
+      `DELETE FROM royalty_invoices`,
+      `UPDATE royalty_invoices SET total_due_vnd = 0`,
+      `DELETE FROM pos_sales`,
+      `UPDATE pos_sales SET qty_sold = 0`,
+      `UPDATE stores SET partner_id = 1`,
+      `UPDATE stream_events_log SET payload_json = '{}'`,
+      `DELETE FROM schema_migrations`,
+      `CREATE TABLE mine (id INT)`,
+      `CREATE FUNCTION mine() RETURNS INT LANGUAGE sql AS 'SELECT 1'`,
+      `ALTER TABLE pos_sales DISABLE ROW LEVEL SECURITY`,
+      `TRUNCATE pos_sales`,
+    ];
+    for (const sql of denied) expect(await run(sql), sql).toBe('42501');
+    expect(await run(`SELECT * FROM auth_find_user('SAIGON@chaincore.dev')`)).toBe(1);
+    expect(await run(`SELECT * FROM auth_find_user('%')`)).toBe(0);
+    const helper = await db.admin.query(`SELECT has_function_privilege('public', 'auth_find_user(text)', 'EXECUTE') AS open`);
+    expect(helper.rows[0].open).toBe(false);
+  });
+
+  it('shows the lines of a supply order only to those who see the order', async () => {
+    const lines = (role: 'PARTNER' | 'STORE', partnerId: number, storeId: number | null) =>
+      api.withTenant({ role, partnerId, storeId }, async (c) => (await c.query('SELECT 1 FROM supply_order_items')).rowCount);
+    expect(await lines('STORE', 1, 1)).toBeGreaterThan(0);
+    expect(await lines('STORE', 1, 2)).toBe(0);
+    expect(await lines('PARTNER', 2, null)).toBe(0);
+    const foreign = api.withTenant({ role: 'PARTNER', partnerId: 2, storeId: null }, (c) =>
+      c.query(`INSERT INTO supply_order_items (supply_order_id, ingredient_id, qty_ordered, unit_cost_vnd, subtotal_vnd) VALUES (1, 2, 1, 1, 1)`),
+    );
+    await expect(foreign).rejects.toMatchObject({ code: '42501' });
+  });
+
+  it('keeps the API from starting with the rights of the owner or without the migrations', async () => {
+    const check = (service: RlsDbService) => (service as any).checkDatabase();
+    await expect(check(await connectApi(db.adminUrl))).rejects.toThrow('must not use');
+    await db.admin.query(`UPDATE schema_migrations SET name = 'x' WHERE name = $1`, [migrationFiles().at(-1)]);
+    await expect(check(api)).rejects.toThrow(`missing: ${migrationFiles().at(-1)}`);
+    await db.admin.query(`UPDATE schema_migrations SET name = $1 WHERE name = 'x'`, [migrationFiles().at(-1)]);
+    await check(api);
+  });
+
+  it('refuses a migration that was changed after it had been applied', async () => {
+    await db.admin.query(`UPDATE schema_migrations SET checksum = 'other' WHERE name = $1`, [migrationFiles()[0]]);
+    await expect(migrate(db, silent)).rejects.toThrow('was changed after it had been applied');
+  });
+
+  it('takes over a database of an earlier release and repairs rows that name the wrong partner', async () => {
+    const old = await database('upgrade');
+    const { admin } = old;
+    // What the first release created by itself, with what it let through.
+    await admin.query(fs.readFileSync(path.join(__dirname, '../migrations', migrationFiles()[0]), 'utf8'));
+    await admin.query('GRANT ALL ON ALL TABLES IN SCHEMA public TO chaincore_app');
+    await admin.query(`SELECT set_config('app.tenant_role', 'HQ', false)`);
+    await seedDemoData(admin);
+    await admin.query(
+      `UPDATE inventory_audits SET opening_qty = 0, closing_qty = 0 WHERE store_id = 1 AND ingredient_id = 1 AND period_ym = $1`,
+      [OPEN],
+    );
+    const sale = await admin.query(
+      `INSERT INTO pos_sales (partner_id, store_id, period_ym, menu_item_id, qty_sold, gross_vnd)
+       VALUES (1, 3, 'abc', 1, 1, 62000) RETURNING id`,
+    );
+    await admin.query(
+      `INSERT INTO royalty_invoices (invoice_code, partner_id, store_id, period_ym, settled_by, gross_sales_vnd, approved_promo_vnd,
+         net_sales_vnd, royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd, brand_compliant, max_shrinkage_pct)
+       VALUES ('ROY-ODD', 1, 1, 'abc', 'x', 0, 0, 0, 5000000, 0, 0, 5000000, true, 0)`,
+    );
+    await admin.query(`UPDATE supply_orders SET period_ym = 'abc'`);
+    const before = (await admin.query('SELECT COUNT(*)::int AS n FROM pos_sales')).rows[0].n;
+
+    const warnings: string[] = [];
+    await migrate(old, { log: () => {}, warn: (m) => warnings.push(m) });
+    expect(warnings.join('\n')).toContain(`please review ids ${sale.rows[0].id}`);
+    expect((await admin.query('SELECT COUNT(*)::int AS n FROM pos_sales')).rows[0].n).toBe(before);
+    expect((await admin.query(`SELECT partner_id FROM pos_sales WHERE id = $1`, [sale.rows[0].id])).rows[0].partner_id).toBe(2);
+    expect((await admin.query(`SELECT period_ym FROM supply_orders`)).rows[0].period_ym).toBe(OPEN);
+    const uncounted = await admin.query(`SELECT COUNT(*)::int AS n FROM inventory_audits WHERE closing_qty IS NULL`);
+    expect(uncounted.rows[0].n).toBe(1);
+
+    const upgraded = await connectApi(old.appUrl);
+    // HQ can still get rid of an invoice for a month that does not exist.
+    await upgraded.withTenant(SYSTEM, (c) =>
+      c.query(`UPDATE royalty_invoices SET status = 'VOIDED' WHERE invoice_code = 'ROY-ODD'`),
+    );
+    // The wide rights of the earlier release are gone.
+    await expect(upgraded.appPool.query('SELECT 1 FROM users')).rejects.toMatchObject({ code: '42501' });
+  });
+});

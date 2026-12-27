@@ -1,6 +1,8 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import type { Response } from 'express';
-import type { TenantContext } from '../db/rls.service';
+import type { PoolClient } from 'pg';
+import { RlsDbService, SYSTEM, type TenantContext } from '../db/rls.service';
+import { EVENT_CHANNEL } from '../kafka/kafka.service';
 
 interface SseClient {
   id: number;
@@ -10,10 +12,71 @@ interface SseClient {
 }
 
 @Injectable()
-export class SseEventService implements OnModuleDestroy {
+export class SseEventService implements OnApplicationBootstrap, OnModuleDestroy {
+  private readonly logger = new Logger(SseEventService.name);
   private nextId = 1;
   private clients = new Map<number, SseClient>();
   private closing = false;
+  private listener: PoolClient | null = null;
+  private lastId: number | null = null;
+  private forwarding: Promise<void> = Promise.resolve();
+
+  constructor(@Inject(RlsDbService) private readonly db: RlsDbService) {}
+
+  onApplicationBootstrap() {
+    void this.listen();
+  }
+
+  /** Every API instance hears of every logged event, whichever instance logged it. */
+  private async listen(): Promise<void> {
+    while (!this.closing) {
+      let client: PoolClient | null = null;
+      try {
+        client = await this.db.appPool.connect();
+        if (this.closing) return client.release();
+        this.listener = client;
+        const ended = new Promise<void>((resolve) => client!.once('end', resolve));
+        client.on('notification', (n) => this.forward('id = $1', Number(n.payload)));
+        await client.query(`LISTEN ${EVENT_CHANNEL}`);
+        if (this.lastId === null) {
+          const max = await this.db.withTenant(SYSTEM, (c) =>
+            c.query(`SELECT COALESCE(MAX(id), 0) AS id FROM stream_events_log`),
+          );
+          this.lastId ??= Number(max.rows[0].id);
+        } else {
+          this.forward('id > $1', this.lastId); // what was logged while nobody listened
+        }
+        await ended;
+      } catch (err) {
+        if (!this.closing) this.logger.warn(`Live events are not available: ${err instanceof Error ? err.message : err}`);
+      }
+      if (this.closing) return;
+      this.listener = null;
+      client?.release(true); // it must not go back into the pool, it still listens
+      await new Promise((r) => setTimeout(r, 1_000));
+    }
+  }
+
+  private forward(which: 'id = $1' | 'id > $1', id: number): void {
+    this.forwarding = this.forwarding
+      .then(async () => {
+        for (let from = id, more = true; more; ) {
+          const { rows } = await this.db.withTenant(SYSTEM, (c) =>
+            c.query(
+              `SELECT id, topic, partner_id, store_id, payload_json FROM stream_events_log WHERE ${which} ORDER BY id LIMIT 500`,
+              [from],
+            ),
+          );
+          for (const r of rows) {
+            from = Number(r.id);
+            this.lastId = Math.max(this.lastId ?? 0, from);
+            this.publishToTenant(r.topic, r.partner_id, r.store_id, r.payload_json);
+          }
+          more = rows.length === 500;
+        }
+      })
+      .catch((err) => this.logger.warn(`An event did not reach the live streams: ${err.message}`));
+  }
 
   subscribe(tenant: TenantContext, res: Response): void {
     if (this.closing) {
@@ -91,6 +154,8 @@ export class SseEventService implements OnModuleDestroy {
 
   onModuleDestroy(): void {
     this.closing = true;
+    this.listener?.release(true); // ends the connection and with it listen()
+    this.listener = null;
     for (const id of Array.from(this.clients.keys())) {
       const c = this.clients.get(id);
       if (c) {

@@ -1,5 +1,6 @@
-import { Module } from '@nestjs/common';
-import { APP_FILTER } from '@nestjs/core';
+import { Inject, type MiddlewareConsumer, Module, type NestModule, type OnModuleDestroy } from '@nestjs/common';
+import { APP_FILTER, HttpAdapterHost } from '@nestjs/core';
+import type { NextFunction, Request, Response } from 'express';
 import { AppController } from './app.controller';
 import { RlsDbService } from './db/rls.service';
 import { SseEventService } from './events/sse.service';
@@ -10,4 +11,23 @@ import { PgErrorFilter } from './pg-error.filter';
   controllers: [AppController],
   providers: [RlsDbService, SseEventService, KafkaStreamService, { provide: APP_FILTER, useClass: PgErrorFilter }],
 })
-export class AppModule {}
+export class AppModule implements NestModule, OnModuleDestroy {
+  private stopping = false;
+
+  constructor(@Inject(HttpAdapterHost) private readonly http: HttpAdapterHost) {}
+
+  configure(consumer: MiddlewareConsumer) {
+    consumer
+      .apply((_req: Request, res: Response, next: NextFunction) => {
+        if (this.stopping) res.setHeader('Connection', 'close');
+        next();
+      })
+      .forRoutes('{*path}');
+  }
+
+  /** The server stops once all connections are closed. A proxy that keeps using one would hold it up forever. */
+  onModuleDestroy() {
+    this.stopping = true;
+    setTimeout(() => this.http.httpAdapter.getHttpServer().closeAllConnections(), 4_000).unref();
+  }
+}

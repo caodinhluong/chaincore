@@ -1,22 +1,9 @@
-import type { INestApplication } from '@nestjs/common';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { RlsDbService } from '../src/db/rls.service';
-import { type Api, ENDED, login, OPEN, startApp } from './support';
-
-async function waitFor<T>(fn: () => Promise<T | null>, timeoutMs = 10_000, intervalMs = 250): Promise<T> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const val = await fn();
-    if (val) return val;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
-}
+import { type Api, ENDED, login, OPEN, startApp, waitFor } from './support';
 
 describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka Integration', () => {
-  let app: INestApplication;
+  let ctx: Awaited<ReturnType<typeof startApp>>;
   let baseUrl: string;
-  let db: RlsDbService;
   let api: Api;
   let hqToken: string;
   let partner1Token: string;
@@ -24,10 +11,8 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
   let store1Token: string;
 
   beforeAll(async () => {
-    ({ app, baseUrl, db, api } = await startApp('int'));
-
-    // Give Redpanda consumer group brief settle time
-    await new Promise((r) => setTimeout(r, 800));
+    ctx = await startApp('int');
+    ({ baseUrl, api } = ctx);
 
     hqToken = await login(api, 'hq');
     partner1Token = await login(api, 'partner1');
@@ -36,13 +21,13 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
   }, 60_000);
 
   afterAll(async () => {
-    await app?.close();
+    await ctx?.stop();
   }, 30_000);
 
-  it('1. verifies PostgreSQL 16 FORCE RLS policies (7 tables), NOSUPERUSER app role, Redpanda connection & JWT auth', async () => {
+  it('1. verifies PostgreSQL 16 FORCE RLS policies (9 tables), NOSUPERUSER app role, Redpanda connection & JWT auth', async () => {
     const health = await api('/health');
     expect(health.status).toBe(200);
-    expect(health.data.rlsPoliciesActive).toBe(7);
+    expect(health.data.rlsProtectedTables).toBe(9);
     expect(health.data.appRole).toBe('chaincore_app');
     expect(health.data.appRoleIsSuperuser).toBe(false);
     expect(health.data.appRoleBypassRls).toBe(false);
@@ -71,7 +56,7 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
   });
 
   it('2. blocks cross-tenant writes: hidden stores answer 404, and PostgreSQL itself refuses the rows', async () => {
-    const sales = async () => (await db.adminPool.query('SELECT COUNT(*)::int AS n FROM pos_sales')).rows[0].n;
+    const sales = async () => (await ctx.admin.query('SELECT COUNT(*)::int AS n FROM pos_sales')).rows[0].n;
     const before = await sales();
     for (const token of [store1Token, partner1Token]) {
       const attempts = [
@@ -95,7 +80,7 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
 
     // The same without the API's own checks, straight through the runtime role.
     const insert = (role: 'PARTNER' | 'STORE', partnerId: number, storeId: number) =>
-      db
+      ctx.db
         .withTenant({ role, partnerId: 1, storeId: role === 'STORE' ? 1 : null }, (c) =>
           c.query(
             `INSERT INTO pos_sales (partner_id, store_id, period_ym, menu_item_id, qty_sold, gross_vnd)
@@ -144,7 +129,6 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
       token: partner1Token,
     });
     expect(settled.status).toBe(201);
-    expect(settled.data.eventTransport).toBe('redpanda');
     expect(settled.data.invoice.status).toBe('ISSUED');
     expect(settled.data.invoice.brand_compliant).toBe(true);
     const invId = settled.data.invoice.id;
@@ -251,7 +235,6 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
         token: store1Token,
       });
       expect(delivered.status).toBe(200);
-      expect(delivered.data.eventTransport).toBe('redpanda');
       expect(delivered.data.order.status).toBe('DELIVERED');
 
       // Verify inventory_audits received_qty incremented atomically (30000 -> 31000)
@@ -272,7 +255,7 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
 
       // Verify Store #1 received SSE event, while Partner #2 received ZERO Store #1 events!
       await waitFor(async () =>
-        s1Chunks.join('').includes('chaincore.supply.delivered') ? true : null,
+        s1Chunks.join('').includes('chaincore.supply.delivered') ,
       );
       expect(p2Chunks.join('')).not.toContain('chaincore.supply.delivered');
 
