@@ -93,6 +93,22 @@ export function newPassword(body: Body, field: string, email: string): string {
   return value;
 }
 
+/** The value of a field, or null when a PATCH leaves it out. */
+export const given = <T>(body: Body, field: string, read: () => T): T | null =>
+  body[field] === undefined ? null : read();
+
+/** A month for a change of the catalog: the running one, which is the default, or one of the next twelve. */
+export function periodFromNow(value: unknown, field: string, now: Date = new Date()): string {
+  const current = currentPeriod(now);
+  if (value === undefined || value === null) return current;
+  if (!isPeriod(value)) throw new BadRequestException(`${field} must have the form YYYY-MM`);
+  if (value < current) throw new BadRequestException(`${field} must not lie in the past: ended months keep their recipes`);
+  if (value > `${Number(current.slice(0, 4)) + 1}${current.slice(4)}`) {
+    throw new BadRequestException(`${field} must lie within the next 12 months`);
+  }
+  return value;
+}
+
 /** A month that has begun, by default the current one. Nothing can be sold, counted or billed in the future. */
 export function periodUpToNow(value: unknown, now: Date = new Date()): string {
   const current = currentPeriod(now);

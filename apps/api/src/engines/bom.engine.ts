@@ -169,6 +169,7 @@ export function computeBomVariance(
     totalVarianceCostVnd,
     maxShrinkagePct: Math.round(maxShrinkagePct * 10) / 10,
     shrinkageAlertsCount,
-    brandCompliant: maxShrinkagePct <= 5.0 && rows.every((r) => r.status === 'NORMAL'),
+    // Sales without any recipe cannot be checked, so they earn nothing either.
+    brandCompliant: maxShrinkagePct <= 5.0 && (rows.length > 0 || posSales.length === 0) && rows.every((r) => r.status === 'NORMAL'),
   };
 }
