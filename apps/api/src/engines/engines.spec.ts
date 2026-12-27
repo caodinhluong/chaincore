@@ -9,12 +9,24 @@ import {
   needsRehash,
   NO_USER_HASH,
   signJwt,
+  temporaryPassword,
   verifyJwt,
   verifyPassword,
 } from './auth.engine';
 import { computeBomVariance } from './bom.engine';
 import { escapeCsvCell, exportBomVarianceCsv, exportRoyaltiesCsv } from './csv.engine';
-import { periodUpToNow, positiveInt, quantity, readBody, text } from './input.engine';
+import {
+  code,
+  email,
+  newPassword,
+  periodUpToNow,
+  positiveInt,
+  quantity,
+  rate,
+  readBody,
+  text,
+  wholeAmount,
+} from './input.engine';
 import { LoginThrottle } from './login-throttle.engine';
 import { currentPeriod, isPeriod, previousPeriod } from './period.engine';
 import { computeRoyaltySettlement } from './royalty.engine';
@@ -198,35 +210,21 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
       expect((throttle as unknown as { attempts: Map<string, unknown> }).attempts.size).toBeLessThanOrEqual(10_000);
     });
 
-    it('signs, verifies, and rejects tampered or expired HS256 tenant JWTs', () => {
+    it('signs, verifies, and rejects tampered, expired or sessionless tokens', () => {
       const now = 1_750_000_000;
-      const token = signJwt(
-        {
-          sub: 4,
-          email: 'sgn01@chaincore.dev',
-          displayName: 'District 1 Store Mgr',
-          role: 'STORE',
-          partnerId: 1,
-          storeId: 1,
-        },
-        'unit-secret',
-        3600,
-        now,
-      );
+      const sid = '3f2a5c1e-7b1d-4c55-9d0a-2f6f3f1f9b11';
+      const token = signJwt({ sub: 4, sid }, 3600, 'unit-secret', now);
+      expect(verifyJwt(token, 'unit-secret', now + 100)).toEqual({ sub: 4, sid });
 
-      const valid = verifyJwt(token, 'unit-secret', now + 100);
-      expect(valid).not.toBeNull();
-      expect(valid?.role).toBe('STORE');
-      expect(valid?.partnerId).toBe(1);
-      expect(valid?.storeId).toBe(1);
-
+      // Without a session, as earlier releases made them
+      expect(verifyJwt(signJwt({ sub: 4 } as never, 3600, 'unit-secret', now), 'unit-secret', now)).toBeNull();
       // Expired token rejected
       expect(verifyJwt(token, 'unit-secret', now + 7200)).toBeNull();
       // Wrong secret rejected
       expect(verifyJwt(token, 'other-secret', now + 100)).toBeNull();
       // Tampered payload rejected
       const [h, , s] = token.split('.');
-      const forgedPayload = Buffer.from(JSON.stringify({ sub: 1, email: 'x', role: 'HQ', exp: now + 9999 }))
+      const forgedPayload = Buffer.from(JSON.stringify({ sub: 1, sid, exp: now + 9999 }))
         .toString('base64url');
       expect(verifyJwt(`${h}.${forgedPayload}.${s}`, 'unit-secret', now + 100)).toBeNull();
       expect(verifyJwt('not-a-jwt', 'unit-secret', now)).toBeNull();
@@ -275,6 +273,26 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
       for (const t of ['', 'too long', 7, 'a\0b']) expect(() => text({ t }, 't', 1, 5)).toThrow(/t must/);
       expect(readBody({ a: 1 }, ['a'])).toEqual({ a: 1 });
       for (const body of [null, 'x', [], { a: 1, partnerId: 2 }]) expect(() => readBody(body, ['a'])).toThrow();
+    });
+
+    it('checks codes, addresses, shares and new passwords', () => {
+      expect(code({ c: ' str-dad-01 ' }, 'c')).toBe('STR-DAD-01');
+      for (const c of ['A', 'A B', '-AB', 'A--B', '=1+1', 'Đà', '../x']) expect(() => code({ c }, 'c')).toThrow(/c /);
+      expect(email({ e: ' New@Example.com ' }, 'e')).toBe('new@example.com');
+      for (const e of ['x', 'a@', '@b', 'a b@c', 'a@b@c', 7]) expect(() => email({ e }, 'e')).toThrow(/e must/);
+      expect(rate({ r: 0.06 }, 'r')).toBe(0.06);
+      for (const r of [6, 0.51, -0.1, '0.06']) expect(() => rate({ r }, 'r')).toThrow(/r must/);
+      expect(wholeAmount({ n: 0 }, 'n')).toBe(0);
+      expect(() => wholeAmount({ n: 0.5 }, 'n')).toThrow(/whole/);
+
+      const next = (p: unknown) => newPassword({ p }, 'p', 'saigon@chaincore.dev');
+      expect(next(' four random words ')).toBe(' four random words ');
+      for (const p of ['short', 'aaaaaaaaaaaaaaaa', 'Saigon-2026-pass', '', null, 'x'.repeat(1025)]) expect(() => next(p)).toThrow();
+      // A name of a few letters appears in many good passwords.
+      expect(newPassword({ p: 'maple rocket 81' }, 'p', 'ma@x.dev')).toBe('maple rocket 81');
+      const made = [temporaryPassword(), temporaryPassword()];
+      expect(new Set(made).size).toBe(2);
+      for (const p of made) expect(next(p)).toBe(p);
     });
   });
 

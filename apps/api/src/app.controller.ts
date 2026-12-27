@@ -7,7 +7,6 @@ import {
   Get,
   Headers,
   HttpCode,
-  HttpException,
   Inject,
   NotFoundException,
   Param,
@@ -16,29 +15,16 @@ import {
   Post,
   Put,
   Query,
-  Req,
   Res,
-  UnauthorizedException,
 } from '@nestjs/common';
-import type { Request, Response } from 'express';
+import type { Response } from 'express';
 import type { PoolClient } from 'pg';
-import { RlsDbService, SETTLED_EARLY_SQL, SYSTEM, TenantContext } from './db/rls.service';
-import {
-  AuthClaims,
-  NO_USER_HASH,
-  canSettleRoyalty,
-  extractBearerToken,
-  hashPassword,
-  isHqRole,
-  needsRehash,
-  signJwt,
-  verifyJwt,
-  verifyPassword,
-} from './engines/auth.engine';
+import { AuthService, toTenant } from './auth.service';
+import { RlsDbService, SETTLED_EARLY_SQL, SYSTEM } from './db/rls.service';
+import { type AuthClaims, canSettleRoyalty, isHqRole } from './engines/auth.engine';
 import { BomRecipeLine, computeBomVariance } from './engines/bom.engine';
 import { exportBomVarianceCsv, exportRoyaltiesCsv } from './engines/csv.engine';
 import { periodUpToNow, positiveInt, quantity, readBody, text } from './engines/input.engine';
-import { LoginThrottle } from './engines/login-throttle.engine';
 import { currentPeriod } from './engines/period.engine';
 import { computeRoyaltySettlement } from './engines/royalty.engine';
 import {
@@ -55,37 +41,16 @@ const storeLockKey = (storeId: number) => 77000 + storeId;
 
 @Controller()
 export class AppController {
-  private readonly loginThrottle = new LoginThrottle();
-
   constructor(
     @Inject(RlsDbService) private readonly db: RlsDbService,
+    @Inject(AuthService) private readonly auth: AuthService,
     @Inject(KafkaStreamService) private readonly kafka: KafkaStreamService,
     @Inject(SseEventService) private readonly sse: SseEventService,
   ) {}
 
-  private requireAuth(headers: Record<string, string | undefined>, queryToken?: unknown): AuthClaims {
-    const token = extractBearerToken(headers['authorization']) || (typeof queryToken === 'string' ? queryToken.trim() : null);
-    if (!token) {
-      throw new UnauthorizedException('Missing Bearer JWT token');
-    }
-    const claims = verifyJwt(token);
-    if (!claims) {
-      throw new UnauthorizedException('Invalid or expired JWT token');
-    }
-    return claims;
-  }
-
-  private toTenant(claims: AuthClaims): TenantContext {
-    return {
-      role: claims.role,
-      partnerId: claims.partnerId,
-      storeId: claims.storeId,
-    };
-  }
-
   /** A change together with its events: both are saved or neither. Redpanda gets the events afterwards. */
   private async change<T>(claims: AuthClaims, work: (client: PoolClient) => Promise<T>): Promise<T> {
-    const result = await this.db.withTenant(this.toTenant(claims), work);
+    const result = await this.db.withTenant(toTenant(claims), work);
     this.kafka.wake();
     return result;
   }
@@ -208,80 +173,10 @@ export class AppController {
     };
   }
 
-  @Post('/v1/auth/login')
-  @HttpCode(200)
-  async login(@Body() rawBody: unknown, @Req() req: Request) {
-    const body = readBody(rawBody, ['email', 'password']);
-    const email = text(body, 'email', 1, 254).toLowerCase();
-    const password = body.password;
-    if (typeof password !== 'string' || password.length === 0 || password.length > 1024) {
-      throw new BadRequestException('Email and password are required');
-    }
-
-    // Per address against trying many accounts; then per account and address, so a stranger cannot lock somebody out.
-    const accountKey = `${req.ip} ${email}`;
-    const wait = this.loginThrottle.take(`${req.ip}`, 30) || this.loginThrottle.take(accountKey, 5);
-    if (wait > 0) {
-      req.res?.setHeader('Retry-After', String(wait));
-      throw new HttpException(`Too many sign-in attempts, please wait ${wait} seconds`, 429);
-    }
-
-    const res = await this.db.appPool.query(`SELECT * FROM auth_find_user($1)`, [email]);
-    const u = res.rows[0];
-    const valid = await verifyPassword(password, u?.password_hash ?? NO_USER_HASH);
-    if (!u || !valid) {
-      throw new UnauthorizedException('Invalid email or password');
-    }
-    this.loginThrottle.clear(accountKey);
-    if (needsRehash(u.password_hash)) {
-      await this.db.appPool.query(`SELECT auth_upgrade_hash($1, $2, $3)`, [
-        u.id,
-        u.password_hash,
-        await hashPassword(password),
-      ]);
-    }
-
-    const userPayload = {
-      sub: Number(u.id),
-      email: u.email as string,
-      displayName: u.display_name as string,
-      role: u.role as 'HQ' | 'PARTNER' | 'STORE',
-      partnerId: u.partner_id !== null ? Number(u.partner_id) : null,
-      storeId: u.store_id !== null ? Number(u.store_id) : null,
-    };
-    const token = signJwt(userPayload);
-    return {
-      token,
-      user: {
-        id: userPayload.sub,
-        email: userPayload.email,
-        displayName: userPayload.displayName,
-        role: userPayload.role,
-        partnerId: userPayload.partnerId,
-        storeId: userPayload.storeId,
-      },
-    };
-  }
-
-  @Get('/v1/auth/me')
-  async me(@Headers() headers: Record<string, string | undefined>) {
-    const claims = this.requireAuth(headers);
-    return {
-      user: {
-        id: claims.sub,
-        email: claims.email,
-        displayName: claims.displayName,
-        role: claims.role,
-        partnerId: claims.partnerId,
-        storeId: claims.storeId,
-      },
-    };
-  }
-
   @Get('/v1/stores')
   async listStores(@Headers() headers: Record<string, string | undefined>) {
-    const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
+    const claims = await this.auth.require(headers);
+    const tenant = toTenant(claims);
     return this.db.withTenant(tenant, async (client) => {
       // Zero WHERE clauses — PostgreSQL FORCE RLS filters strictly by JWT tenant hierarchy!
       const storesRes = await client.query(`
@@ -306,7 +201,7 @@ export class AppController {
 
   @Get('/v1/catalog')
   async getCatalog(@Headers() headers: Record<string, string | undefined>) {
-    this.requireAuth(headers);
+    await this.auth.require(headers);
     const items = await this.db.appPool.query(`SELECT * FROM menu_items ORDER BY id`);
     const ings = await this.db.appPool.query(`SELECT * FROM ingredients ORDER BY id`);
     const recipes = await this.db.appPool.query(`
@@ -328,7 +223,7 @@ export class AppController {
     @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     if (!isHqRole(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ can modify standardized BOM recipes');
     }
@@ -337,7 +232,7 @@ export class AppController {
     const ingredientId = positiveInt(body, 'ingredientId');
     const qty = quantity(body, 'qtyPerUnit');
     if (qty === 0) throw new BadRequestException('qtyPerUnit must be more than 0');
-    const res = await this.db.withTenant(this.toTenant(claims), (client) =>
+    const res = await this.db.withTenant(toTenant(claims), (client) =>
       client.query(
         `UPDATE bom_recipes SET qty_per_unit = $3
          WHERE menu_item_id = $1 AND ingredient_id = $2
@@ -357,8 +252,8 @@ export class AppController {
     @Query('period') rawPeriod: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
+    const claims = await this.auth.require(headers);
+    const tenant = toTenant(claims);
     const period = periodUpToNow(rawPeriod);
     return this.db.withTenant(tenant, (client) => this.computeStoreAnalysis(client, storeId, period));
   }
@@ -370,9 +265,9 @@ export class AppController {
     @Headers() headers: Record<string, string | undefined>,
     @Res() res: Response,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     const period = periodUpToNow(rawPeriod);
-    const analysis = await this.db.withTenant(this.toTenant(claims), (client) =>
+    const analysis = await this.db.withTenant(toTenant(claims), (client) =>
       this.computeStoreAnalysis(client, storeId, period),
     );
     const csv = exportBomVarianceCsv(analysis.store.code, period, analysis.explosion.rows);
@@ -389,7 +284,7 @@ export class AppController {
     @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     const body = readBody(rawBody, ['storeId', 'periodYm', 'menuItemId', 'qtySold', 'promoDiscountVnd']);
     const storeId = positiveInt(body, 'storeId');
     const menuItemId = positiveInt(body, 'menuItemId');
@@ -433,7 +328,7 @@ export class AppController {
     @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     // Received goods are not part of a count: only a confirmed delivery changes them.
     const body = readBody(rawBody, ['periodYm', 'ingredientId', 'openingQty', 'closingQty']);
     const ingredientId = positiveInt(body, 'ingredientId');
@@ -482,7 +377,7 @@ export class AppController {
     @Query('period') rawPeriod: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     if (!canSettleRoyalty(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ or Regional Partner can settle monthly royalties');
     }
@@ -555,8 +450,8 @@ export class AppController {
 
   @Get('/v1/royalties')
   async listRoyalties(@Headers() headers: Record<string, string | undefined>) {
-    const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
+    const claims = await this.auth.require(headers);
+    const tenant = toTenant(claims);
     return this.db.withTenant(tenant, async (client) => {
       // Zero WHERE clauses — PostgreSQL FORCE RLS filters strictly by tenant hierarchy!
       const res = await client.query(`
@@ -574,8 +469,8 @@ export class AppController {
     @Headers() headers: Record<string, string | undefined>,
     @Res() res: Response,
   ) {
-    const claims = this.requireAuth(headers);
-    const { invoices } = await this.db.withTenant(this.toTenant(claims), async (client) => {
+    const claims = await this.auth.require(headers);
+    const { invoices } = await this.db.withTenant(toTenant(claims), async (client) => {
       const r = await client.query(`
         SELECT ri.*, s.code AS store_code, s.name AS store_name
         FROM royalty_invoices ri
@@ -596,7 +491,7 @@ export class AppController {
     @Param('id', ParseIntPipe) id: number,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     // The one who is owed the money confirms that it has arrived.
     if (!isHqRole(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ can confirm that a royalty invoice has been paid');
@@ -640,7 +535,7 @@ export class AppController {
     @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     const reason = text(readBody(rawBody, ['reason']), 'reason', 3, 500);
 
     const invoice = await this.change(claims, async (client) => {
@@ -679,7 +574,7 @@ export class AppController {
     @Param('id', ParseIntPipe) id: number,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     if (!isHqRole(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ can void royalty invoices');
     }
@@ -717,8 +612,8 @@ export class AppController {
 
   @Get('/v1/supply-orders')
   async listSupplyOrders(@Headers() headers: Record<string, string | undefined>) {
-    const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
+    const claims = await this.auth.require(headers);
+    const tenant = toTenant(claims);
     return this.db.withTenant(tenant, async (client) => {
       // Zero WHERE clauses — PostgreSQL FORCE RLS filters supply_orders by tenant!
       const ordersRes = await client.query(`
@@ -762,7 +657,7 @@ export class AppController {
     @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     const body = readBody(rawBody, ['storeId', 'periodYm', 'notes', 'items']);
     const storeId = positiveInt(body, 'storeId');
     const notes = text(body, 'notes', 0, 500);
@@ -832,7 +727,7 @@ export class AppController {
     @Param('id', ParseIntPipe) id: number,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
     if (!isHqRole(claims.role)) {
       throw new ForbiddenException('Only Franchisor HQ Central Kitchen can dispatch supply orders');
     }
@@ -873,7 +768,7 @@ export class AppController {
     @Param('id', ParseIntPipe) id: number,
     @Headers() headers: Record<string, string | undefined>,
   ) {
-    const claims = this.requireAuth(headers);
+    const claims = await this.auth.require(headers);
 
     return this.change(claims, async (client) => {
       const lockRes = await client.query(
@@ -940,8 +835,8 @@ export class AppController {
 
   @Get('/v1/events')
   async listStreamEvents(@Headers() headers: Record<string, string | undefined>) {
-    const claims = this.requireAuth(headers);
-    const tenant = this.toTenant(claims);
+    const claims = await this.auth.require(headers);
+    const tenant = toTenant(claims);
     const events = await this.db.withTenant(tenant, async (client) => {
       // Zero WHERE clauses — PostgreSQL FORCE RLS isolates stream_events_log per tenant!
       const res = await client.query(
@@ -954,12 +849,11 @@ export class AppController {
   }
 
   @Get('/v1/events/stream')
-  streamEvents(
+  async streamEvents(
     @Headers() headers: Record<string, string | undefined>,
-    @Query('token') token: unknown,
     @Res() res: Response,
   ) {
-    const claims = this.requireAuth(headers, token);
-    this.sse.subscribe(this.toTenant(claims), res);
+    const claims = await this.auth.require(headers);
+    this.sse.subscribe(claims, res);
   }
 }

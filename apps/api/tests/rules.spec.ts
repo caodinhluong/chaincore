@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { signJwt } from '../src/engines/auth.engine';
+import { signJwt, verifyJwt } from '../src/engines/auth.engine';
 import { type Api, ENDED, login, OPEN, startApp } from './support';
 
 describe('Billing, stock and sign-in rules against real PostgreSQL', () => {
@@ -181,17 +181,15 @@ describe('Billing, stock and sign-in rules against real PostgreSQL', () => {
       [400, api('/v1/stores/99999999999/bom-variance', { token: hq })],
       [400, api('/v1/stores/1/bom-variance/export.csv?period=%22%0d%0aX:1', { token: hq })],
       [400, api('/v1/catalog/bom', { method: 'PATCH', token: hq, body: { menuItemId: 1, ingredientId: 1, qtyPerUnit: 0 } })],
-      [401, api('/v1/events/stream?token=a&token=b')],
+      [401, api(`/v1/events/stream?token=${hq}`)],
       [400, api('/v1/auth/login', { method: 'POST', body: { email: 7, password: [] } })],
     ];
     for (const [i, [status, call]] of cases.entries()) expect((await call).status, `case ${i}`).toBe(status);
   });
 
   it('refuses tokens signed with the published secret, slows down guessing and upgrades old hashes', async () => {
-    const forged = signJwt(
-      { sub: 1, email: 'x', displayName: 'x', role: 'HQ', partnerId: null, storeId: null },
-      'chaincore-v2-dev-jwt-secret-change-in-prod',
-    );
+    const { sub, sid } = verifyJwt(hq)!;
+    const forged = signJwt({ sub, sid }, 3600, 'chaincore-v2-dev-jwt-secret-change-in-prod');
     expect((await api('/v1/stores', { token: forged })).status).toBe(401);
 
     const old = `pbkdf2_sha256$10000$salt$${crypto.pbkdf2Sync('Store@2026', 'salt', 10_000, 32, 'sha256').toString('hex')}`;

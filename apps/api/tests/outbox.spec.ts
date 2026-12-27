@@ -120,7 +120,10 @@ describe('Events reach the log exactly once, whatever happens to Redpanda', () =
       expect((await second.api('/health')).data.redpandaConnected).toBe(false);
       const seen = await Promise.all(
         [ctx.baseUrl, second.baseUrl].map(async (url) => {
-          const res = await fetch(`${url}/v1/events/stream?token=${encodeURIComponent(token)}`, { signal: stop.signal });
+          const res = await fetch(`${url}/v1/events/stream`, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: stop.signal,
+          });
           const out = { text: '' };
           void (async () => {
             for await (const part of res.body as any) out.text += Buffer.from(part).toString();

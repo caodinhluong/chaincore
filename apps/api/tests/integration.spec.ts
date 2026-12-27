@@ -177,10 +177,12 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
     // Subscribe to Live SSE as Store #1 AND as Partner #2 (Partner #2 must NOT receive Store #1 events!)
     const s1Ctrl = new AbortController();
     const p2Ctrl = new AbortController();
-    const s1Res = await fetch(`${baseUrl}/v1/events/stream?token=${encodeURIComponent(store1Token)}`, {
+    const s1Res = await fetch(`${baseUrl}/v1/events/stream`, {
+      headers: { Authorization: `Bearer ${store1Token}` },
       signal: s1Ctrl.signal,
     });
-    const p2Res = await fetch(`${baseUrl}/v1/events/stream?token=${encodeURIComponent(partner2Token)}`, {
+    const p2Res = await fetch(`${baseUrl}/v1/events/stream`, {
+      headers: { Authorization: `Bearer ${partner2Token}` },
       signal: p2Ctrl.signal,
     });
     expect(s1Res.status).toBe(200);
