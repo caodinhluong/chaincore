@@ -10,9 +10,19 @@ Relying purely on application-level `WHERE store_id = $1` filters is fragile: a 
 4. **One Owner per Store**: A policy sees only its own columns, so on its own it would let a partner write `(own partner_id, rival store_id)`. Composite foreign keys `(store_id, partner_id) → stores (id, partner_id)` on `pos_sales`, `inventory_audits`, `royalty_invoices` and `supply_orders` make that pair impossible (`23503`).
 5. **The API Never Takes a Partner From the Request**: `requireStore` reads the store through RLS and uses its owner. A hidden store answers `404`, like one that does not exist.
 
-6. **Few Rights**: Grants are per table and column. The API can move an invoice to another status but not change its amounts, and it can delete nothing but sent outbox rows. `users` is out of reach: sign-in uses two `SECURITY DEFINER` functions, `auth_find_user` (one account by email) and `auth_upgrade_hash`.
+6. **Few Rights**: Grants are per table and column. The API can move an invoice to another status but not change its amounts, and it can delete nothing but sent outbox rows and sessions. It can write password hashes and never read them; sign-in and sessions use `SECURITY DEFINER` functions (`auth_*`), each for one account or session.
 
-RLS trusts `app.tenant_role`, which the API sets from the verified token. It protects against a forgotten filter, not against somebody who can run SQL as `chaincore_app`: they can call themselves HQ.
+RLS trusts `app.tenant_role`, which the API sets from the account of the session. It protects against a forgotten filter, not against somebody who can run SQL as `chaincore_app`: they can call themselves HQ.
+
+### Accounts and sessions
+
+- The token holds an account id and a session id, signed and valid for 12 hours. `AuthService.require` reads the session and its account from the database on every request, so role, scope and state are always the current ones.
+- A row in `sessions` is one sign-in. Sign-out deletes it; a new password deletes the others of the account; a reset, a change of role or scope and disabling delete all of them. Every 10 seconds each API instance closes the live streams whose session is gone.
+- Sign-in opens a session only if the password hash it checked is still the current one. Whoever ends sessions locks the account first and its sessions second.
+- `/v1/admin` is for HQ. Each change takes the advisory lock `76998` and checks again that the caller's session is open, so a request already on its way ends with the account that sent it. Nobody can disable the own account or change its role, so one HQ account always remains.
+- `users` and `sessions` have RLS without `FORCE`: the functions run as the owner and must see every account. In `partners`, `stores`, `users` and `sessions` only HQ can write.
+- An account that is enabled needs the scope of its role (`users_scope_check`). To delete a store or partner by SQL, disable or move its accounts first.
+- The browser keeps the token in `localStorage` and sends it as a header, also for the live stream, which it reads with `fetch` because `EventSource` cannot send headers.
 
 ### Migrations
 
