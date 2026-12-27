@@ -20,6 +20,12 @@ Franchise billing and raw-material replenishment have strict financial invariant
    - Publish 5 domain topics (`pos.recorded`, `audit.updated`, `shrinkage.alert`, `royalty.settled`, `supply.delivered`) tagged with `{ partnerId, storeId }` to Redpanda v24.2 via `kafkajs`.
    - Consumer persists consumed messages into `FORCE RLS`-protected `stream_events_log` AND broadcasts them through `SseEventService.publishToTenant`, delivering live frames strictly to matching `HQ` / `PARTNER` / `STORE` SSE subscribers.
 
+## Amendment 2026-12-27: Months Close
+
+- Only a month that has ended can be settled, and only HQ confirms a payment: the partner owes the money.
+- While a month has an active invoice, sales and counts for it are refused. They take `pg_advisory_xact_lock_shared` on the key that the settlement locks exclusively. HQ reopens the month by voiding the invoice. A paid invoice is final, except one that an earlier release made before its month was over.
+- `inventory_audits.received_qty` is written by deliveries only, into the month in which the delivery is confirmed. Crediting the month of the order would put goods behind a closing count that was already made.
+
 ## Consequences
 
 - Verified under 10-way concurrent royalty settlement, 10-way invoice payment, and 10-way supply delivery storms (`tests/stress.spec.ts`) with zero duplicate invoices, zero double payments, and exact single-credit stock accounting.
