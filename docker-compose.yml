@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chaincore_dev}
       POSTGRES_DB: ${POSTGRES_DB:-chaincore}
     ports:
-      - "${POSTGRES_PORT:-5442}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5442}:5432"
     volumes:
       - chaincore_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -32,7 +32,7 @@ services:
       - --advertise-kafka-addr
       - internal://redpanda:9092,external://localhost:${REDPANDA_EXTERNAL_PORT:-19092}
     ports:
-      - "${REDPANDA_EXTERNAL_PORT:-19092}:19092"
+      - "127.0.0.1:${REDPANDA_EXTERNAL_PORT:-19092}:19092"
     healthcheck:
       test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
       interval: 10s
@@ -55,8 +55,10 @@ services:
       APP_DATABASE_URL: postgresql://chaincore_app:chaincore_rls_pass@postgres:5432/${POSTGRES_DB:-chaincore}
       KAFKA_BROKERS: redpanda:9092
       KAFKAJS_NO_PARTITIONER_WARNING: "1"
-      JWT_SECRET: ${JWT_SECRET:-chaincore-v2-dev-jwt-secret-change-in-prod}
-      AUTO_SEED: ${AUTO_SEED:-true}
+      JWT_SECRET: ${JWT_SECRET:?run "make env" to create .env with a private secret}
+      AUTO_SEED: ${DEMO:-false}
+      WEB_ORIGINS: ${WEB_ORIGINS:-http://localhost:${WEB_PORT:-3003},http://127.0.0.1:${WEB_PORT:-3003}}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
     ports:
       - "${API_PORT:-8087}:8087"
     healthcheck:
@@ -71,6 +73,7 @@ services:
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8087}
+        NEXT_PUBLIC_DEMO_LOGIN: ${DEMO:-false}
     container_name: chaincore-web
     depends_on:
       api:
