@@ -17,8 +17,16 @@ export interface PhysicalAuditRecord {
   ingredientId: number;
   openingQty: number;
   receivedQty: number;
-  closingQty: number;
+  /** null: goods arrived, but nobody has counted the stock yet. */
+  closingQty: number | null;
 }
+
+export type VarianceStatus =
+  | 'SHRINKAGE_ALERT'
+  | 'UNDER_PORTION_ALERT'
+  | 'MISSING_AUDIT' // no closing count, so consumption is unknown
+  | 'UNEXPECTED_USAGE' // consumed although nothing was sold that contains it
+  | 'NORMAL';
 
 export interface BomVarianceRow {
   ingredientId: number;
@@ -26,16 +34,18 @@ export interface BomVarianceRow {
   ingredientName: string;
   unit: string;
   theoreticalConsumed: number;
-  actualConsumed: number;
-  varianceQty: number;
-  variancePct: number;
-  varianceCostVnd: number;
-  status: 'SHRINKAGE_ALERT' | 'UNDER_PORTION_ALERT' | 'NORMAL';
+  /** The next four are null when they cannot be known: without a count, or a percentage of nothing. */
+  actualConsumed: number | null;
+  varianceQty: number | null;
+  variancePct: number | null;
+  varianceCostVnd: number | null;
+  status: VarianceStatus;
 }
 
 export interface BomExplosionSummary {
   rows: BomVarianceRow[];
   totalTheoreticalCostVnd: number;
+  /** Counted ingredients only, like the variance total. */
   totalActualCostVnd: number;
   totalVarianceCostVnd: number;
   maxShrinkagePct: number;
@@ -47,6 +57,7 @@ export interface BomExplosionSummary {
  * Explodes menu-level POS sales through HQ BOM recipes to compute theoretical raw-material consumption,
  * then reconciles against physical inventory audits (opening + received - closing) to detect
  * shrinkage (> +8% over-usage) or under-portioning (< -8% skimping).
+ * A store is only compliant when every recipe ingredient has been counted: not counting must never pay off.
  */
 export function computeBomVariance(
   posSales: PosSaleRecord[],
@@ -84,29 +95,50 @@ export function computeBomVariance(
   const rows: BomVarianceRow[] = [];
   let totalTheoreticalCostVnd = 0;
   let totalActualCostVnd = 0;
+  let totalVarianceCostVnd = 0;
   let maxShrinkagePct = 0;
   let shrinkageAlertsCount = 0;
 
   for (const [ingredientId, meta] of ingredientMeta.entries()) {
     const audit = auditByIngredient.get(ingredientId);
     const theoretical = Math.round(meta.theoretical * 100) / 100;
-    const actual = audit
-      ? Math.round(Math.max(0, audit.openingQty + audit.receivedQty - audit.closingQty) * 100) / 100
-      : theoretical;
-
-    const varianceQty = Math.round((actual - theoretical) * 100) / 100;
-    const variancePct =
-      theoretical > 0 ? Math.round((varianceQty / theoretical) * 1000) / 10 : 0;
-
     const theoCost = Math.round(theoretical * meta.unitCostVnd);
+    totalTheoreticalCostVnd += theoCost;
+
+    const base = {
+      ingredientId,
+      ingredientCode: meta.code,
+      ingredientName: meta.name,
+      unit: meta.unit,
+      theoreticalConsumed: theoretical,
+    };
+    if (!audit || audit.closingQty === null) {
+      rows.push({
+        ...base,
+        actualConsumed: null,
+        varianceQty: null,
+        variancePct: null,
+        varianceCostVnd: null,
+        status: 'MISSING_AUDIT',
+      });
+      continue;
+    }
+
+    const actual = Math.round(Math.max(0, audit.openingQty + audit.receivedQty - audit.closingQty) * 100) / 100;
+    const varianceQty = Math.round((actual - theoretical) * 100) / 100;
+    const unexpected = theoretical === 0 && actual > 0;
+    const variancePct = theoretical > 0 ? Math.round((varianceQty / theoretical) * 1000) / 10 : 0;
+
     const actCost = Math.round(actual * meta.unitCostVnd);
     const varCost = actCost - theoCost;
-
-    totalTheoreticalCostVnd += theoCost;
     totalActualCostVnd += actCost;
+    totalVarianceCostVnd += varCost;
 
-    let status: BomVarianceRow['status'] = 'NORMAL';
-    if (variancePct > 8.0) {
+    let status: VarianceStatus = 'NORMAL';
+    if (unexpected) {
+      status = 'UNEXPECTED_USAGE';
+      shrinkageAlertsCount++;
+    } else if (variancePct > 8.0) {
       status = 'SHRINKAGE_ALERT';
       shrinkageAlertsCount++;
     } else if (variancePct < -8.0) {
@@ -117,26 +149,24 @@ export function computeBomVariance(
     }
 
     rows.push({
-      ingredientId,
-      ingredientCode: meta.code,
-      ingredientName: meta.name,
-      unit: meta.unit,
-      theoreticalConsumed: theoretical,
+      ...base,
       actualConsumed: actual,
       varianceQty,
-      variancePct,
+      variancePct: unexpected ? null : variancePct,
       varianceCostVnd: varCost,
       status,
     });
   }
 
-  rows.sort((a, b) => Math.abs(b.variancePct) - Math.abs(a.variancePct));
+  // What has no percentage needs attention first.
+  const weight = (r: BomVarianceRow) => (r.variancePct === null ? Number.MAX_VALUE : Math.abs(r.variancePct));
+  rows.sort((a, b) => weight(b) - weight(a));
 
   return {
     rows,
     totalTheoreticalCostVnd,
     totalActualCostVnd,
-    totalVarianceCostVnd: totalActualCostVnd - totalTheoreticalCostVnd,
+    totalVarianceCostVnd,
     maxShrinkagePct: Math.round(maxShrinkagePct * 10) / 10,
     shrinkageAlertsCount,
     brandCompliant: maxShrinkagePct <= 5.0 && rows.every((r) => r.status === 'NORMAL'),

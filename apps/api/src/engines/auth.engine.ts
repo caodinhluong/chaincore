@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+
+const pbkdf2 = promisify(crypto.pbkdf2);
 
 export type TenantRole = 'HQ' | 'PARTNER' | 'STORE';
 
@@ -16,23 +19,37 @@ export interface AuthClaims extends AuthUserPayload {
   exp: number;
 }
 
-const DEFAULT_SECRET = 'chaincore-v2-dev-jwt-secret-change-in-prod';
-const PBKDF2_ROUNDS = 10_000;
+/** The default of earlier releases. It is public, so whoever still has it in an .env file has no secret. */
+const PUBLISHED_SECRET = 'chaincore-v2-dev-jwt-secret-change-in-prod';
+const PBKDF2_ROUNDS = 600_000;
 const PBKDF2_KEYLEN = 32;
 
 export function getJwtSecret(): string {
-  return process.env.JWT_SECRET || DEFAULT_SECRET;
+  const secret = process.env.JWT_SECRET || '';
+  if (secret.length < 32 || secret === PUBLISHED_SECRET) {
+    throw new Error(
+      'JWT_SECRET must be a private value of at least 32 characters. Create one with: openssl rand -hex 32',
+    );
+  }
+  return secret;
 }
 
-export function hashPassword(password: string, explicitSalt?: string): string {
-  const salt = explicitSalt ?? crypto.randomBytes(16).toString('hex');
-  const derived = crypto
-    .pbkdf2Sync(password, salt, PBKDF2_ROUNDS, PBKDF2_KEYLEN, 'sha256')
-    .toString('hex');
-  return `pbkdf2_sha256$${PBKDF2_ROUNDS}$${salt}$${derived}`;
+// Derived off the main thread: at this cost a synchronous call would stop every other request.
+export async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await pbkdf2(password, salt, PBKDF2_ROUNDS, PBKDF2_KEYLEN, 'sha256');
+  return `pbkdf2_sha256$${PBKDF2_ROUNDS}$${salt}$${derived.toString('hex')}`;
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
+/** Verified for an unknown email, so that the answer takes as long as for a known one. */
+export const NO_USER_HASH = `pbkdf2_sha256$${PBKDF2_ROUNDS}$no-such-user$${'00'.repeat(PBKDF2_KEYLEN)}`;
+
+/** Whether a hash was made with fewer rounds than today and should be replaced at the next sign-in. */
+export function needsRehash(storedHash: string): boolean {
+  return Number(storedHash.split('$')[1]) < PBKDF2_ROUNDS;
+}
+
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split('$');
   if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') {
     return false;
@@ -43,7 +60,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   if (!Number.isInteger(rounds) || rounds < 1000 || !salt || !expectedHex) {
     return false;
   }
-  const actualBuf = crypto.pbkdf2Sync(password, salt, rounds, PBKDF2_KEYLEN, 'sha256');
+  const actualBuf = await pbkdf2(password, salt, rounds, PBKDF2_KEYLEN, 'sha256');
   const expectedBuf = Buffer.from(expectedHex, 'hex');
   if (actualBuf.length !== expectedBuf.length) {
     return false;
@@ -145,6 +162,6 @@ export function isHqRole(role?: TenantRole | null): boolean {
   return role === 'HQ';
 }
 
-export function canSettleOrPayRoyalty(role?: TenantRole | null): boolean {
+export function canSettleRoyalty(role?: TenantRole | null): boolean {
   return role === 'HQ' || role === 'PARTNER';
 }

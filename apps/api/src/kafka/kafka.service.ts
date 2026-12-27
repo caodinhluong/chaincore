@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnApplicationShutdown, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Consumer, Kafka, Producer } from 'kafkajs';
 import { RlsDbService } from '../db/rls.service';
 import { SseEventService } from '../events/sse.service';
@@ -19,7 +19,7 @@ export interface EventTenantScope {
 }
 
 @Injectable()
-export class KafkaStreamService implements OnModuleInit, OnModuleDestroy {
+export class KafkaStreamService implements OnModuleInit, OnModuleDestroy, OnApplicationShutdown {
   private readonly logger = new Logger(KafkaStreamService.name);
   private producer: Producer | null = null;
   private consumer: Consumer | null = null;
@@ -101,8 +101,12 @@ export class KafkaStreamService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  // Nest stops accepting requests between these two: consume nothing more first, publish until the last request is done.
   async onModuleDestroy() {
     await this.consumer?.disconnect().catch(() => {});
+  }
+
+  async onApplicationShutdown() {
     await this.producer?.disconnect().catch(() => {});
   }
 
