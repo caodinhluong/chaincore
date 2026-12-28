@@ -10,7 +10,7 @@ Relying purely on application-level `WHERE store_id = $1` filters is fragile: a 
 4. **One Owner per Store**: A policy sees only its own columns, so on its own it would let a partner write `(own partner_id, rival store_id)`. Composite foreign keys `(store_id, partner_id) → stores (id, partner_id)` on `pos_sales`, `inventory_audits`, `royalty_invoices` and `supply_orders` make that pair impossible (`23503`).
 5. **The API Never Takes a Partner From the Request**: `requireStore` reads the store through RLS and uses its owner. A hidden store answers `404`, like one that does not exist.
 
-6. **Few Rights**: Grants are per table and column. The API can move an invoice to another status but not change its amounts, and it can delete nothing but sent outbox rows, sessions and plans for later months. It can write password hashes and never read them; sign-in and sessions use `SECURITY DEFINER` functions (`auth_*`), each for one account or session.
+6. **Few Rights**: Grants are per table and column. The API can move an invoice to another status but not change its amounts or its history, and it can delete nothing but sent outbox rows, sessions and plans for later months. It can write password hashes and never read them; sign-in and sessions use `SECURITY DEFINER` functions (`auth_*`), each for one account or session.
 
 RLS trusts `app.tenant_role`, which the API sets from the account of the session. It protects against a forgotten filter, not against somebody who can run SQL as `chaincore_app`: they can call themselves HQ.
 
@@ -29,6 +29,7 @@ RLS trusts `app.tenant_role`, which the API sets from the account of the session
 - `ingredients`, `menu_items`, `menu_item_prices` and `bom_recipes` are the same for everybody. Every role reads them, and policies let only HQ write them. They have RLS without `FORCE`, like `users`.
 - Changes run like those of `/v1/admin`: under the advisory lock `76998`, after another look at the session.
 - `invoice_analyses` follows its invoice: who may see the invoice sees the analysis, and only a settlement by HQ or the partner adds one.
+- `invoice_entries` follows it too. HQ adds every kind of entry, a partner or store only a dispute, and a settlement its first one.
 
 ### Migrations
 
@@ -55,7 +56,20 @@ $R_{m,i}$ is the recipe of month $p$. An item that is not sold in $p$ does not m
 
 A period is a month `YYYY-MM` in Asia/Ho_Chi_Minh. The active (not `VOIDED`) invoice of a month closes it: sales and counts answer `409`. Everything that books into a month takes the shared advisory lock `77000 + storeId`, a settlement takes it exclusively, so a sale is either in the invoice or refused. A delivery is booked into the month in which it is confirmed, whatever month the order names.
 
-Earlier releases could settle a month that was still running. HQ may void such an invoice even when it is paid; otherwise a paid invoice is final.
+Earlier releases could settle a month that was still running. HQ can void such an invoice like any other.
+
+### Invoices and money
+
+```
+ISSUED or DISPUTED ── payments reach the amount due ──► PAID ── refund ──► ISSUED, or DISPUTED if the dispute was still open
+ISSUED ── dispute ──► DISPUTED ── reject-dispute ──► ISSUED
+ISSUED, DISPUTED or PAID with nothing received ── void ──► VOIDED
+```
+
+- `invoice_entries` is the history. The API role can add rows and not change them. The money received is the sum of the amounts; refunds are negative.
+- Every step locks the invoice `FOR UPDATE`, then reads the sum, then writes the entry and the status. Payments and refunds name the last entry the sender knows, so a repeated request answers `409`.
+- The trigger `check_invoice_status` refuses a status that does not agree with the money. `start_invoice_history` adds the first entry with the invoice.
+- `due_on` is the business day of the settlement plus the `payment_term_days` of the partner. `overdue` is calculated when the invoices are read.
 
 ### Prices, recipes and months
 
@@ -77,6 +91,6 @@ Without the broker, requests work as usual, events wait, and `/health` shows `re
 | `chaincore.pos.recorded` | New store POS sale recorded | `store-{id}` |
 | `chaincore.audit.updated` | Stock count submitted | `store-{id}` |
 | `chaincore.shrinkage.alert` | A submitted count shows `> +8%` or unexplained loss | `store-{id}` |
-| `chaincore.royalty.settled` | Royalty invoice changed; `action` is `ISSUED`, `DISPUTED`, `PAID` or `VOIDED` | `{invoiceCode}` |
+| `chaincore.royalty.settled` | Royalty invoice changed; `action` is `ISSUED`, `PARTLY_PAID`, `PAID`, `REFUNDED`, `DISPUTED`, `DISPUTE_REJECTED` or `VOIDED` | `{invoiceCode}` |
 | `chaincore.supply.updated` | Supply order placed or sent; `action` is `CREATED` or `DISPATCHED` | `{orderCode}` |
 | `chaincore.supply.delivered` | Delivery confirmed | `{orderCode}` |
