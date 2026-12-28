@@ -16,14 +16,15 @@ Built for franchise networks with a strict 3-tier hierarchy (**Franchisor HQ →
 
 2. **BOM Recipe Explosion, Live Shrinkage Remediation & Brand Compliance Rebates**
    - Explodes item-level POS volume through HQ BOM recipes (`bom_recipes`) to calculate theoretical raw-material consumption and reconciles against physical inventory audits (`opening + received - closing = actual`).
-   - Stores submit updated physical audits (`PUT /v1/stores/:storeId/inventory-audits`) to remediate shrinkage (`> +8%`) or under-portioning (`< -8%`) in real time — automatically unlocking the **`1.5%` Central Kitchen Brand Compliance Rebate** once peak shrinkage drops `<= 5%`.
+   - Stores submit updated physical audits (`PUT /v1/stores/:storeId/inventory-audits`) to remediate shrinkage or under-portioning in real time — automatically unlocking the **`1.5%` Central Kitchen Brand Compliance Rebate** once every ingredient is within its limit. HQ sets the limits per ingredient (by default an alert above `8%` and the rebate up to `5%`).
    - The rebate needs a **complete count**: a recipe ingredient without one is `MISSING_AUDIT`, stock that disappears without any sale is `UNEXPECTED_USAGE`, and both cost the rebate. Received quantities come only from confirmed deliveries; a count cannot change them.
 
 3. **Row-Locked Royalty Settlement & Central Kitchen Supply Order Lifecycles**
    - **Duplicate-Proof Royalty Billing**: Partial unique index `ux_royalty_active_period` + `pg_advisory_xact_lock` guarantee strictly **1 active invoice per `(store_id, period_ym)`** (`409 Conflict` under concurrent storms), with `FOR UPDATE`-locked transitions and RFC 4180 formula-safe CSV exports.
    - **Money Is a Ledger**: Payments (also in parts), refunds, disputes, their rejection and voids are rows that are only added, each with who and when. An invoice is `PAID` when its entries add up to the amount due, and cannot be voided while money is held for it; a trigger enforces both. A repeated or outdated request is refused (`409`).
    - **Closed Months**: Only a month that has ended (Asia/Ho_Chi_Minh) can be settled. Its invoice closes it for sales and counts (`409`) until HQ voids the invoice; a delivery counts in the month in which it is confirmed. HQ or the partner settles, **only HQ records the money**. The payment term of the partner sets the due date.
-   - **Central Kitchen Replenishment**: Stores order raw ingredients (`MOQ >= 100`), HQ dispatches (`PENDING → DISPATCHED`), and `DELIVERED` locks the order `FOR UPDATE` to atomically credit `inventory_audits.received_qty` strictly once.
+   - **Central Kitchen Replenishment**: Stores order raw ingredients (smallest order per ingredient, by default `100`), HQ dispatches (`PENDING → DISPATCHED`), and `DELIVERED` locks the order `FOR UPDATE` to atomically credit `inventory_audits.received_qty` strictly once.
+   - **Checked Deliveries**: Only what arrived goes into the stock. Reporting less than arrived could hide shrinkage and earn the rebate, so HQ checks every shortage before the month can be settled, and can correct a delivery until then. Orders can be cancelled with a reason; once they are on their way, only by HQ.
 
 4. **Transactional Outbox, Redpanda (Kafka) + Live SSE Streaming**
    - Every change writes its event in the same transaction (`event_outbox`). A relay sends it to **Redpanda v24.2** via `kafkajs` afterwards (6 topics: `pos.recorded`, `audit.updated`, `shrinkage.alert`, `royalty.settled`, `supply.updated`, `supply.delivered`). A hung or stopped broker does not slow down a request; events wait and `/health` shows how many (`eventsPending`).
@@ -59,6 +60,7 @@ Architecture Decision Records:
 - [ADR-004: Sessions in the Database and HQ Administration](docs/adr/004-database-sessions-and-hq-administration.md)
 - [ADR-005: A Catalog That Counts by Month, and Stored Analyses](docs/adr/005-catalog-by-month-and-stored-analyses.md)
 - [ADR-006: The History of an Invoice as a Ledger](docs/adr/006-invoice-history-as-a-ledger.md)
+- [ADR-007: Checked Deliveries and Limits per Ingredient](docs/adr/007-checked-deliveries-and-limits-per-ingredient.md)
 
 ---
 
@@ -90,11 +92,11 @@ All 5 verification layers run cleanly against real **PostgreSQL 16**, real **Red
 
 | Layer | Suite | Verified Result |
 | :--- | :--- | :--- |
-| **Layer 1: Backend Unit + Coverage** | `apps/api/src/engines/engines.spec.ts` | **19 / 19 PASSED**, **`99.27%` stmt coverage** across `src/engines/` |
-| **Layer 2: Frontend Unit + Typecheck + Build** | `apps/web/src/lib/__tests__/*.test.ts` + `tsc --noEmit` + `next build` | **8 / 8 PASSED**, **0 TypeScript errors**, Next.js 15 standalone build (`122 kB` First Load JS) |
-| **Layer 3: Real PG16 FORCE RLS + Redpanda Integration** | `apps/api/tests/integration.spec.ts`, `rules.spec.ts`, `migrate.spec.ts`, `outbox.spec.ts`, `accounts.spec.ts`, `catalog.spec.ts`, `payments.spec.ts` | **51 / 51 PASSED** — 11 RLS tables, cross-tenant writes refused by API and database, rights of `chaincore_app`, closed months, deliveries, bad input, sign-in limit, upgrade of an older database, lost connections, a hanging broker, lost confirmations, two API instances, accounts from creation to first sale, revoked sessions and streams, HQ-only administration, prices and recipes by month, stored analyses, payments in parts, refunds, disputes and due dates, BOM remediation + 1.5% rebate, royalty & supply lifecycles, CSV exports, RLS-scoped SSE |
+| **Layer 1: Backend Unit + Coverage** | `apps/api/src/engines/engines.spec.ts` | **20 / 20 PASSED**, **`99.32%` stmt coverage** across `src/engines/` |
+| **Layer 2: Frontend Unit + Typecheck + Build** | `apps/web/src/lib/__tests__/*.test.ts` + `tsc --noEmit` + `next build` | **8 / 8 PASSED**, **0 TypeScript errors**, Next.js 15 standalone build (`123 kB` First Load JS) |
+| **Layer 3: Real PG16 FORCE RLS + Redpanda Integration** | `apps/api/tests/integration.spec.ts`, `rules.spec.ts`, `migrate.spec.ts`, `outbox.spec.ts`, `accounts.spec.ts`, `catalog.spec.ts`, `payments.spec.ts`, `supply.spec.ts` | **57 / 57 PASSED** — 11 RLS tables, cross-tenant writes refused by API and database, rights of `chaincore_app`, closed months, deliveries, bad input, sign-in limit, upgrade of an older database, lost connections, a hanging broker, lost confirmations, two API instances, accounts from creation to first sale, revoked sessions and streams, HQ-only administration, prices and recipes by month, stored analyses, payments in parts, refunds, disputes and due dates, cancelled orders, short and corrected deliveries, limits per ingredient, BOM remediation + 1.5% rebate, royalty & supply lifecycles, CSV exports, RLS-scoped SSE |
 | **Layer 4: Concurrency Race & Pooled-RLS Stress** | `apps/api/tests/stress.spec.ts` | **4 / 4 PASSED** — 10-way royalty settle (`1×201`, `9×409`), 10-way payment (`1×201`, `9×409`), 10-way delivery (`1×200`, `9×409`, exact stock `70000 → 75000`), 15-way mixed-tenant pool storm (`0` leaks), sales racing with a settlement |
-| **Layer 5: Full-Stack Real Chromium E2E** | `apps/web/tests/chaincore.e2e.ts` | **5 / 5 PASSED** — JWT AuthGate + 3-tier FORCE RLS + cross-tenant write block, POS + BOM shrinkage remediation + Royalty settle & payment in two parts, Central Kitchen supply order + Redpanda stream, partner + store + account set up by HQ, forced password change, session ended by HQ, a new item with recipe from the catalog to its first sale and its end |
+| **Layer 5: Full-Stack Real Chromium E2E** | `apps/web/tests/chaincore.e2e.ts` | **5 / 5 PASSED** — JWT AuthGate + 3-tier FORCE RLS + cross-tenant write block, POS + BOM shrinkage remediation + Royalty settle & payment in two parts, Central Kitchen supply order with a short delivery, its correction and a cancelled order + Redpanda stream, partner + store + account set up by HQ, forced password change, session ended by HQ, a new item with recipe from the catalog to its first sale and its end |
 
 ---
 

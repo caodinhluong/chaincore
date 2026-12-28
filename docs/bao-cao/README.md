@@ -49,4 +49,5 @@ ChainCore là nền tảng vận hành cho **một chuỗi F&B nhượng quyền
 | [07 — Kết quả: tài khoản, phiên đăng nhập và quản trị](07-ket-qua-tai-khoan-va-phien.md) | Thu hồi phiên, đổi mật khẩu, màn hình quản trị của HQ, bằng chứng, phần còn lại |
 | [08 — Kết quả: danh mục, giá và định mức theo tháng](08-ket-qua-danh-muc-va-dinh-muc-theo-thang.md) | Màn hình danh mục của HQ, giá và định mức có hiệu lực theo tháng, phân tích lưu kèm hoá đơn, bằng chứng, phần còn lại |
 | [09 — Kết quả: lịch sử thanh toán hoá đơn](09-ket-qua-lich-su-thanh-toan-hoa-don.md) | Sổ thu, hoàn, khiếu nại và huỷ của từng hoá đơn, hạn trả, bằng chứng, lưu ý khi nâng cấp, phần còn lại |
+| [10 — Kết quả: đơn cung ứng và ngưỡng hao hụt](10-ket-qua-don-cung-ung-va-nguong-hao-hut.md) | Nhận thiếu, HQ kiểm tra, huỷ đơn, ngưỡng riêng từng nguyên liệu, bằng chứng, phần còn lại |
 | [04 — Đánh giá và lộ trình nâng cấp](04-danh-gia-va-lo-trinh-nang-cap.md) | Đối chiếu README ↔ mã, 9 mục bảo mật + 13 lỗi + 13 nợ kỹ thuật, lộ trình 3 đợt, 5 việc làm trước |

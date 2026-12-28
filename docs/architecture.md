@@ -43,12 +43,14 @@ $$\text{Theoretical}_i = \sum_{m} Q^{\text{POS}}_m \cdot R_{m,i}, \qquad \text{A
 
 $$\text{Variance\%}_i = \frac{\text{Actual}_i - \text{Theoretical}_i}{\text{Theoretical}_i} \times 100$$
 
-- `> +8%`: `SHRINKAGE_ALERT` (emits `chaincore.shrinkage.alert` to Redpanda & disqualifies store from the `1.5%` brand compliance rebate).
-- `< -8%`: `UNDER_PORTION_ALERT` (flags recipe skimping).
+Each ingredient has an alert limit (`alert_pct`, by default 8) and a rebate limit (`rebate_pct`, by default 5).
+
+- Above `+alert_pct`: `SHRINKAGE_ALERT` (emits `chaincore.shrinkage.alert` to Redpanda & disqualifies store from the `1.5%` brand compliance rebate).
+- Below `-alert_pct`: `UNDER_PORTION_ALERT` (flags recipe skimping).
 - No count for a recipe ingredient: `MISSING_AUDIT`. A delivery alone leaves `closing_qty` empty, which is not a count.
 - Nothing sold but stock used up: `UNEXPECTED_USAGE` (also raises the alert).
 
-A store is compliant only without any of these and with a peak variance of at most 5%. Sales in a month without any recipe cannot be checked and earn no rebate either.
+A store is compliant only without any of these and with no ingredient above its rebate limit. Sales in a month without any recipe cannot be checked and earn no rebate either.
 
 $R_{m,i}$ is the recipe of month $p$. An item that is not sold in $p$ does not make a store count its ingredients, unless the store has sales of it.
 
@@ -71,11 +73,22 @@ ISSUED, DISPUTED or PAID with nothing received ── void ──► VOIDED
 - The trigger `check_invoice_status` refuses a status that does not agree with the money. `start_invoice_history` adds the first entry with the invoice.
 - `due_on` is the business day of the settlement plus the `payment_term_days` of the partner. `overdue` is calculated when the invoices are read.
 
+### Supply orders
+
+```
+PENDING ── dispatch (HQ) ──► DISPATCHED ── deliver ──► DELIVERED ── check (HQ, repeatable)
+PENDING ── cancel ──► CANCELLED        DISPATCHED ── cancel (HQ) ──► CANCELLED
+```
+
+- `qty_received` is what the store confirmed, `qty_checked` what HQ found. The stock holds `COALESCE(qty_checked, qty_received)`; a check adds the difference to `inventory_audits.received_qty` in the month of the delivery.
+- A settlement answers `409` while the month has a delivery with a shortage that HQ has not checked. A delivery that HQ confirms itself is checked.
+- The trigger `check_supply_order` allows only these steps and only for these roles, and no `DELIVERED` without quantities. The policy `receive_dispatched_items` closes the lines after the delivery for everybody but HQ.
+
 ### Prices, recipes and months
 
 `menu_item_prices` and `bom_recipes` have a column `effective_from`. The row with the latest month up to $p$ applies to $p$; 0 means not sold, or taken out. A sale takes the price of its own month, also when it is entered later. The trigger `keep_ended_months` lets the API write only the running month and later ones, and withdraw only later ones.
 
-Costs, names and rates have no month and apply to everything that is not settled. A settlement stores its analysis in `invoice_analyses`; the analysis and its CSV of a settled month come from there until the invoice is voided. Invoices of releases before this one have none and are calculated with today's costs and rates (`storedAtSettlement: false`).
+Costs, names, limits and rates have no month and apply to everything that is not settled. A settlement stores its analysis in `invoice_analyses`; the analysis and its CSV of a settled month come from there until the invoice is voided. Invoices of releases before this one have none and are calculated with today's costs and rates (`storedAtSettlement: false`).
 
 ## 3. Events
 
@@ -90,7 +103,7 @@ Without the broker, requests work as usual, events wait, and `/health` shows `re
 | :--- | :--- | :--- |
 | `chaincore.pos.recorded` | New store POS sale recorded | `store-{id}` |
 | `chaincore.audit.updated` | Stock count submitted | `store-{id}` |
-| `chaincore.shrinkage.alert` | A submitted count shows `> +8%` or unexplained loss | `store-{id}` |
+| `chaincore.shrinkage.alert` | A submitted count shows shrinkage above the alert limit or unexplained loss | `store-{id}` |
 | `chaincore.royalty.settled` | Royalty invoice changed; `action` is `ISSUED`, `PARTLY_PAID`, `PAID`, `REFUNDED`, `DISPUTED`, `DISPUTE_REJECTED` or `VOIDED` | `{invoiceCode}` |
-| `chaincore.supply.updated` | Supply order placed or sent; `action` is `CREATED` or `DISPATCHED` | `{orderCode}` |
+| `chaincore.supply.updated` | Supply order changed; `action` is `CREATED`, `DISPATCHED`, `CANCELLED` or `CHECKED` | `{orderCode}` |
 | `chaincore.supply.delivered` | Delivery confirmed | `{orderCode}` |
