@@ -104,6 +104,8 @@ export function exportBomVarianceCsv(
       'variance_pct',
       'variance_cost_vnd',
       'status',
+      'alert_pct',
+      'rebate_pct',
     ],
     rows.map((r) => [
       storeCode,
@@ -117,6 +119,8 @@ export function exportBomVarianceCsv(
       r.variancePct,
       r.varianceCostVnd,
       r.status,
+      r.alertPct,
+      r.rebatePct,
     ]),
   );
 }

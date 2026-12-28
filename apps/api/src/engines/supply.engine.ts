@@ -6,6 +6,7 @@ export interface IngredientCatalogItem {
   name: string;
   unit: string;
   unitCostVnd: number;
+  minOrderQty: number;
 }
 
 export interface SupplyOrderLineInput {
@@ -28,8 +29,6 @@ export interface CalculatedSupplyOrder {
   totalUnits: number;
   totalCostVnd: number;
 }
-
-export const MIN_CENTRAL_KITCHEN_QTY = 100;
 
 export function calculateSupplyOrder(
   inputs: SupplyOrderLineInput[],
@@ -57,17 +56,18 @@ export function calculateSupplyOrder(
   let totalUnits = 0;
   let totalCostVnd = 0;
 
-  for (const [ingredientId, qty] of Array.from(mergedQty.entries()).sort((a, b) => a[0] - b[0])) {
+  for (const [ingredientId, sum] of Array.from(mergedQty.entries()).sort((a, b) => a[0] - b[0])) {
     const ing = catalogById.get(ingredientId);
     if (!ing) {
       throw new Error(`Unknown ingredientId ${ingredientId}`);
     }
-    if (qty < MIN_CENTRAL_KITCHEN_QTY) {
+    const roundedQty = Math.round(sum * 100) / 100;
+    if (roundedQty === 0) throw new Error(`Invalid quantity for ingredient ${ingredientId}`);
+    if (roundedQty < ing.minOrderQty) {
       throw new Error(
-        `Ingredient ${ing.code} requires minimum Central Kitchen batch of ${MIN_CENTRAL_KITCHEN_QTY} ${ing.unit}`,
+        `Ingredient ${ing.code} requires minimum Central Kitchen batch of ${ing.minOrderQty} ${ing.unit}`,
       );
     }
-    const roundedQty = Math.round(qty * 100) / 100;
     const subtotalVnd = Math.round(roundedQty * ing.unitCostVnd);
     totalUnits += roundedQty;
     totalCostVnd += subtotalVnd;
@@ -88,6 +88,41 @@ export function calculateSupplyOrder(
     totalUnits: Math.round(totalUnits * 100) / 100,
     totalCostVnd,
   };
+}
+
+export interface ReceivedLine {
+  ingredientId: number;
+  qtyReceived: number;
+}
+
+/**
+ * What arrived for each line of an order. Without `received` everything did.
+ * Otherwise every line has to be named once: a forgotten one must not count as delivered, nor as missing.
+ */
+export function receiveSupplyOrder(
+  ordered: SupplyOrderLineInput[],
+  received: ReceivedLine[] | null,
+): { lines: ReceivedLine[]; short: boolean } {
+  if (received === null) {
+    return { lines: ordered.map((o) => ({ ingredientId: o.ingredientId, qtyReceived: o.qtyOrdered })), short: false };
+  }
+  const byIngredient = new Map(received.map((r) => [r.ingredientId, r.qtyReceived]));
+  if (byIngredient.size !== received.length || received.length !== ordered.length) {
+    throw new Error('Name every ingredient of the order once');
+  }
+  const lines = ordered.map((o) => {
+    const qtyReceived = byIngredient.get(o.ingredientId);
+    if (qtyReceived === undefined) throw new Error('Name every ingredient of the order once');
+    if (qtyReceived > o.qtyOrdered) {
+      throw new Error(`Only ${o.qtyOrdered} of ingredient ${o.ingredientId} were ordered. Order what came in addition`);
+    }
+    return {
+      ingredientId: o.ingredientId,
+      // Orders of earlier releases may have more decimals.
+      qtyReceived: qtyReceived === o.qtyOrdered ? qtyReceived : Math.min(Math.round(qtyReceived * 100) / 100, o.qtyOrdered),
+    };
+  });
+  return { lines, short: lines.some((l, i) => l.qtyReceived < ordered[i].qtyOrdered) };
 }
 
 const ALLOWED_TRANSITIONS: Record<SupplyOrderStatus, SupplyOrderStatus[]> = {

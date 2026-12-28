@@ -128,20 +128,31 @@ export default function CatalogPanel({ catalog, onChanged }: CatalogPanelProps) 
         kind="ingredients"
         title="Ingredients"
         one="ingredient"
-        columns={["Code", "Name", "Unit", "Cost per unit", "State"]}
+        columns={["Code", "Name", "Unit", "Cost per unit", "Smallest order", "Alert / rebate", "State"]}
         busy={busy}
-        editNote="A new cost applies to new orders and to every month that is not settled yet."
+        editNote="A new cost applies to new orders. Cost and limits apply to every month that is not settled yet, also for the rebate. A store that uses much less than the recipes loses the rebate at the alert limit."
         fields={() => [
           { name: "code", label: "Code, for example ING-MILK", onlyNew: true },
           { name: "name", label: "Name" },
           { name: "unit", label: "Unit of recipes, counts and orders, for example g", onlyNew: true },
           { name: "unitCostVnd", label: "Cost per unit (VND)", type: "number", send: Number },
+          { name: "minOrderQty", label: "Smallest order", type: "number", step: 0.01, send: Number },
+          { name: "alertPct", label: "Alert above a difference of (%)", type: "number", max: 50, step: 0.1, group: "tolerance", send: Number },
+          { name: "rebatePct", label: "Rebate up to a shrinkage of (%)", type: "number", max: 50, step: 0.1, group: "tolerance", send: Number },
         ]}
         rows={ingredients.map((i) => ({
           id: i.id,
           testId: i.code,
-          cells: [i.code, i.name, i.unit, fmtVND(i.unit_cost_vnd), i.active ? "In use" : "Not in use"],
-          values: { code: i.code, name: i.name, unit: i.unit, unitCostVnd: String(i.unit_cost_vnd) },
+          cells: [i.code, i.name, i.unit, fmtVND(i.unit_cost_vnd), `${i.min_order_qty.toLocaleString("en-US")} ${i.unit}`, `${i.alert_pct}% / ${i.rebate_pct}%`, i.active ? "In use" : "Not in use"],
+          values: {
+            code: i.code,
+            name: i.name,
+            unit: i.unit,
+            unitCostVnd: String(i.unit_cost_vnd),
+            minOrderQty: String(i.min_order_qty),
+            alertPct: String(i.alert_pct),
+            rebatePct: String(i.rebate_pct),
+          },
           actions: (
             <button
               type="button"
@@ -154,6 +165,7 @@ export default function CatalogPanel({ catalog, onChanged }: CatalogPanelProps) 
             </button>
           ),
         }))}
+        initial={{ minOrderQty: "100", alertPct: "8", rebatePct: "5" }}
         onSave={save("ingredients")}
       />
 
