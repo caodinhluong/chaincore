@@ -8,12 +8,13 @@ import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { CatalogController } from './catalog.controller';
 import { RlsDbService } from './db/rls.service';
+import { RoyaltyController } from './royalty.controller';
 import { SseEventService } from './events/sse.service';
 import { KafkaStreamService } from './kafka/kafka.service';
 import { PgErrorFilter } from './pg-error.filter';
 
 @Module({
-  controllers: [AuthController, AppController, CatalogController, AdminController],
+  controllers: [AuthController, AppController, RoyaltyController, CatalogController, AdminController],
   providers: [RlsDbService, AuthService, AdminService, SseEventService, KafkaStreamService, { provide: APP_FILTER, useClass: PgErrorFilter }],
 })
 export class AppModule implements NestModule, OnModuleDestroy {

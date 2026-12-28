@@ -10,6 +10,7 @@ import {
   priceIn,
   recentPeriods,
   supplyStatusBadgeClass,
+  today,
 } from "../chaincore-helpers";
 
 describe("ChainCore v2.0 Multi-Tenant RBAC & UI Helpers", () => {
@@ -34,6 +35,11 @@ describe("ChainCore v2.0 Multi-Tenant RBAC & UI Helpers", () => {
     expect(["2026-09", "2026-10", "2026-12", "2027-02"].map((m) => priceIn(prices, 1, m))).toEqual([60, 0, 0, 70]);
     expect(priceIn(prices, 2, "2026-12")).toBe(0);
     expect(complianceLabel(false, [])).toContain("NO RECIPES");
+  });
+
+  it("knows the business day, whatever UTC says", () => {
+    expect(today(new Date("2026-12-31T17:00:00Z"))).toBe("2027-01-01");
+    expect(today(new Date("2026-12-31T16:59:59Z"))).toBe("2026-12-31");
   });
 
   it("formats VND currency cleanly from numbers and numeric strings", () => {

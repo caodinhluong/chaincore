@@ -197,6 +197,22 @@ describe('Migrations and the rights of the API role', () => {
          net_sales_vnd, royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd, brand_compliant, max_shrinkage_pct)
        VALUES ('ROY-ODD', 1, 1, 'abc', 'x', 0, 0, 0, 5000000, 0, 0, 5000000, true, 0)`,
     );
+    // An early invoice that was paid and then voided: the only trace of the money is the time.
+    await admin.query(
+      `INSERT INTO royalty_invoices (invoice_code, partner_id, store_id, period_ym, settled_by, gross_sales_vnd, approved_promo_vnd,
+         net_sales_vnd, royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd, brand_compliant, max_shrinkage_pct,
+         status, paid_at, dispute_reason)
+       VALUES ('ROY-LOST', 1, 1, $1, 'x', 0, 0, 0, 5000000, 0, 0, 5000000, true, 0, 'VOIDED', '2026-11-30T18:00:00Z', 'Too much')`,
+      [OPEN],
+    );
+    // One that is simply paid, and one without anything to pay.
+    await admin.query(
+      `INSERT INTO royalty_invoices (invoice_code, partner_id, store_id, period_ym, settled_by, gross_sales_vnd, approved_promo_vnd,
+         net_sales_vnd, royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd, brand_compliant, max_shrinkage_pct,
+         status, paid_at)
+       VALUES ('ROY-PAID', 1, 2, '2026-10', 'x', 0, 0, 0, 7000000, 0, 0, 7000000, true, 0, 'PAID', '2026-11-05T03:00:00Z'),
+         ('ROY-ZERO', 1, 2, '2026-09', 'x', 0, 0, 0, 0, 0, 0, 0, true, 0, 'ISSUED', NULL)`,
+    );
     await admin.query(`UPDATE supply_orders SET period_ym = 'abc'`);
     // Accounts were written by hand: one of a store under the wrong partner, one of a partner without any.
     await admin.query(`UPDATE users SET partner_id = 1 WHERE email = 'han01@chaincore.dev'`);
@@ -217,6 +233,28 @@ describe('Migrations and the rights of the API role', () => {
     expect(repaired.rows.filter((u) => u.off).map((u) => u.email)).toEqual(['saigon@chaincore.dev']);
     expect(repaired.rows.find((u) => u.email === 'han01@chaincore.dev').partner_id).toBe(2);
 
+    expect(warnings.join('\n')).toContain('Record what became of the money: ROY-LOST');
+    const history = await admin.query(
+      `SELECT e.kind, e.amount_vnd, e.paid_on::text, e.actor FROM invoice_entries e JOIN royalty_invoices i ON i.id = e.invoice_id
+       WHERE i.invoice_code = 'ROY-LOST' ORDER BY e.id`,
+    );
+    expect(history.rows).toEqual([
+      { kind: 'ISSUED', amount_vnd: null, paid_on: null, actor: 'x' },
+      { kind: 'DISPUTED', amount_vnd: null, paid_on: null, actor: null },
+      { kind: 'PAYMENT', amount_vnd: '5000000', paid_on: '2026-12-01', actor: null },
+      { kind: 'VOIDED', amount_vnd: null, paid_on: null, actor: null },
+    ]);
+
+    const others = await admin.query(
+      `SELECT i.invoice_code, i.status, e.kind, e.amount_vnd FROM invoice_entries e JOIN royalty_invoices i ON i.id = e.invoice_id
+       WHERE i.invoice_code IN ('ROY-PAID', 'ROY-ZERO') ORDER BY i.id, e.id`,
+    );
+    expect(others.rows.map(Object.values)).toEqual([
+      ['ROY-PAID', 'PAID', 'ISSUED', null],
+      ['ROY-PAID', 'PAID', 'PAYMENT', '7000000'],
+      ['ROY-ZERO', 'PAID', 'ISSUED', null],
+    ]);
+
     // Every recipe and price goes on as it was, for all months.
     const prices = await admin.query(`SELECT effective_from, retail_price_vnd FROM menu_item_prices ORDER BY menu_item_id`);
     expect(prices.rows).toEqual([62_000, 68_000, 48_000, 0].map((p) => ({ effective_from: '2000-01', retail_price_vnd: p })));
@@ -228,6 +266,7 @@ describe('Migrations and the rights of the API role', () => {
     await upgraded.withTenant(SYSTEM, (c) =>
       c.query(`UPDATE royalty_invoices SET status = 'VOIDED' WHERE invoice_code = 'ROY-ODD'`),
     );
+    await admin.query(`UPDATE royalty_invoices SET due_on = '2027-01-31'`);
     // The wide rights of the earlier release are gone.
     await expect(upgraded.appPool.query('SELECT password_hash FROM users')).rejects.toMatchObject({ code: '42501' });
   });

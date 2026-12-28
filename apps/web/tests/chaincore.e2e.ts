@@ -68,8 +68,25 @@ test.describe.serial(
       await expect(page.getByTestId("royalty-table")).toBeVisible();
       await expect(page.getByTestId("invoice-status-STR-SGN-01")).toHaveText("ISSUED");
 
+      // The money arrives in two parts
       await page.getByTestId("btn-pay-invoice-STR-SGN-01").click();
+      await page.getByTestId("field-amount").fill("1000000");
+      await page.getByTestId("field-reference").fill("FT-0001");
+      await page.getByTestId("btn-save-invoice").click();
+      await expect(page.getByTestId("invoice-received-STR-SGN-01")).toContainText("1,000,000");
+      await expect(page.getByTestId("invoice-status-STR-SGN-01")).toHaveText("ISSUED");
+      await expect(page.getByTestId("btn-void-invoice-STR-SGN-01")).toHaveCount(0);
+
+      // The form offers what is still open
+      await page.getByTestId("btn-pay-invoice-STR-SGN-01").click();
+      await page.getByTestId("field-reference").fill("FT-0002");
+      await page.getByTestId("btn-save-invoice").click();
       await expect(page.getByTestId("invoice-status-STR-SGN-01")).toHaveText("PAID");
+      await page.getByTestId("btn-history-STR-SGN-01").click();
+      const history = page.getByTestId("invoice-history").locator("li");
+      await expect(history).toHaveCount(3);
+      await expect(history.nth(1)).toContainText("FT-0001");
+      await expect(history.nth(2)).toContainText("hq@chaincore.dev");
 
       // The settled month no longer takes sales or counts
       await page.getByTestId("tab-bom").click();

@@ -153,7 +153,7 @@ describe('Catalog and recipes that count from a month on', () => {
       ctx.db.withTenant({ role: 'STORE', partnerId, storeId }, async (c) => (await c.query('SELECT 1 FROM invoice_analyses')).rowCount);
     expect([await seen(3, 2), await seen(1, 1)]).toEqual([1, 0]);
 
-    expect((await post(`/v1/royalties/${settled.data.invoice.id}/void`)).status).toBe(200);
+    expect((await post(`/v1/royalties/${settled.data.invoice.id}/void`, { reason: 'Test' })).status).toBe(200);
     expect(row(await analysis(3, ENDED), 'ING-TEA').ingredientName).toBe('Renamed Tea');
 
     // A store cannot write one for its own invoice.

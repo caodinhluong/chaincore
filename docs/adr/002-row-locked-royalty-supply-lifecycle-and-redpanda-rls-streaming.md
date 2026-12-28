@@ -12,7 +12,7 @@ Franchise billing and raw-material replenishment have strict financial invariant
 
 1. **Duplicate-Proof Monthly Royalty Settlement & Payment State Machine**:
    - Enforce a PostgreSQL partial unique index `ux_royalty_active_period ON royalty_invoices (store_id, period_ym) WHERE status <> 'VOIDED'` combined with `pg_advisory_xact_lock(77000 + storeId)` inside `POST /v1/stores/:storeId/royalties/settle`. Concurrent settlements return strictly `1×201 Created` and `N-1×409 Conflict`.
-   - Protect `POST /v1/royalties/:id/pay`, `/dispute`, and `/void` with `SELECT ... FOR UPDATE`, preventing double payment (`409 Conflict`) and allowing HQ voids to unlock re-settlement cleanly.
+   - Protect `POST /v1/royalties/:id/pay`, `/dispute`, and `/void` with `SELECT ... FOR UPDATE`, preventing double payment (`409 Conflict`) and allowing HQ voids to unlock re-settlement cleanly. (`/pay` was replaced later, see [ADR-006](006-invoice-history-as-a-ledger.md).)
 2. **Row-Locked Central Kitchen Supply Orders Linked to BOM Audits**:
    - Enforce `PENDING → DISPATCHED (HQ only) → DELIVERED` transitions via `SELECT ... FOR UPDATE` on `supply_orders`.
    - On `DELIVERED`, iterate sorted `supply_order_items` (`ORDER BY ingredient_id ASC`) and atomically increment `inventory_audits.received_qty` in the same transaction so BOM variance recalculates immediately without double-credit races.

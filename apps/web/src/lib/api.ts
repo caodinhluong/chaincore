@@ -136,6 +136,7 @@ export interface AdminPartner {
   royalty_rate: number;
   marketing_rate: number;
   min_royalty_floor_vnd: string;
+  payment_term_days: number;
 }
 
 export interface AdminUser {
@@ -291,8 +292,13 @@ export interface RoyaltyInvoiceRow {
   brand_compliant: boolean;
   max_shrinkage_pct: number;
   settled_at: string;
-  /** Made before its month was over: HQ may void it even when paid. */
-  settled_early: boolean;
+  /** Null for invoices of earlier releases. */
+  due_on: string | null;
+  overdue: boolean;
+  received_vnd: string;
+  outstanding_vnd: string;
+  /** Sent back with every step, so that nobody decides about an invoice that has changed. */
+  last_entry_id: number;
 }
 
 export interface SupplyOrderRow {
@@ -379,22 +385,30 @@ export const settleStoreRoyalty = (storeId: number, period: string) =>
 export const fetchRoyalties = () =>
   apiFetch<{ invoices: RoyaltyInvoiceRow[] }>("/v1/royalties");
 
-export const payRoyaltyInvoice = (id: number) =>
-  apiFetch<{ invoice: RoyaltyInvoiceRow }>(`/v1/royalties/${id}/pay`, {
-    method: "POST",
-  });
+/** Everything that happened to an invoice. Fields an earlier release did not record are null. */
+export interface InvoiceEntry {
+  id: number;
+  kind: "ISSUED" | "PAYMENT" | "REFUND" | "DISPUTED" | "DISPUTE_REJECTED" | "VOIDED";
+  /** Negative when money went back. */
+  amount_vnd: string | null;
+  method: "BANK" | "CASH" | "OFFSET" | null;
+  reference: string | null;
+  paid_on: string | null;
+  note: string | null;
+  actor: string | null;
+  recorded_at: string | null;
+}
 
-export const disputeRoyaltyInvoice = (id: number, reason: string) =>
-  apiFetch<{ invoice: RoyaltyInvoiceRow }>(`/v1/royalties/${id}/dispute`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ reason }),
-  });
+export const fetchInvoiceEntries = (id: number) => apiFetch<{ entries: InvoiceEntry[] }>(`/v1/royalties/${id}/entries`);
 
-export const voidRoyaltyInvoice = (id: number) =>
-  apiFetch<{ invoice: RoyaltyInvoiceRow }>(`/v1/royalties/${id}/void`, {
-    method: "POST",
-  });
+export const addInvoiceMoney = (
+  id: number,
+  kind: "payments" | "refunds",
+  body: { amountVnd: number; method: string; reference: string; paidOn: string; note: string; lastEntryId: number },
+) => send<{ invoice: RoyaltyInvoiceRow }>("POST", `/v1/royalties/${id}/${kind}`, body);
+
+export const answerInvoice = (id: number, step: "dispute" | "reject-dispute" | "void", reason: string, lastEntryId: number) =>
+  send<{ invoice: RoyaltyInvoiceRow }>("POST", `/v1/royalties/${id}/${step}`, { reason, lastEntryId });
 
 export const fetchSupplyOrders = () =>
   apiFetch<{ orders: SupplyOrderRow[] }>("/v1/supply-orders");

@@ -10,7 +10,7 @@ Built for franchise networks with a strict 3-tier hierarchy (**Franchisor HQ →
 
 1. **Cryptographic Multi-Tenant JWT → PostgreSQL 16 Kernel `FORCE RLS` (10 Tables)**
    - Client headers (`X-Tenant-*`) are never trusted. The **HS256 JWT** only names a session; the API reads role and scope of its account on every request and binds them to transaction-local PostgreSQL GUCs (`set_config(..., true)`) on a dedicated `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS` role (`chaincore_app`).
-   - `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` policies guard **all 10 tenant tables** (`partners`, `stores`, `pos_sales`, `inventory_audits`, `royalty_invoices`, `invoice_analyses`, `supply_orders`, `supply_order_items`, `event_outbox`, `stream_events_log`) for both reads (`USING`) and writes (`WITH CHECK`) with zero manual tenant `WHERE` predicates in application SQL.
+   - `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` policies guard **all 11 tenant tables** (`partners`, `stores`, `pos_sales`, `inventory_audits`, `royalty_invoices`, `invoice_entries`, `invoice_analyses`, `supply_orders`, `supply_order_items`, `event_outbox`, `stream_events_log`) for both reads (`USING`) and writes (`WITH CHECK`) with zero manual tenant `WHERE` predicates in application SQL.
    - Cross-tenant writes are impossible at two levels. The API takes the partner from the store row that RLS shows to the caller, so a hidden store answers **`404`** and a `partnerId` in the request is refused. Below it, PostgreSQL refuses rows outside the tenant (`SQLSTATE 42501`), and composite foreign keys `(store_id, partner_id) → stores` refuse a store under the wrong partner (`23503`).
    - The API holds no owner rights. A separate `migrate` step changes the schema; the API signs in as `chaincore_app`, whose grants cover only the columns it writes. It can never read a password hash, delete an invoice or change an amount, and it refuses to start with a stronger account.
 
@@ -20,8 +20,9 @@ Built for franchise networks with a strict 3-tier hierarchy (**Franchisor HQ →
    - The rebate needs a **complete count**: a recipe ingredient without one is `MISSING_AUDIT`, stock that disappears without any sale is `UNEXPECTED_USAGE`, and both cost the rebate. Received quantities come only from confirmed deliveries; a count cannot change them.
 
 3. **Row-Locked Royalty Settlement & Central Kitchen Supply Order Lifecycles**
-   - **Duplicate-Proof Royalty Billing**: Partial unique index `ux_royalty_active_period` + `pg_advisory_xact_lock` guarantee strictly **1 active invoice per `(store_id, period_ym)`** (`409 Conflict` under concurrent storms), with `FOR UPDATE`-locked `ISSUED → PAID | DISPUTED | VOIDED` transitions and RFC 4180 formula-safe CSV exports.
-   - **Closed Months**: Only a month that has ended (Asia/Ho_Chi_Minh) can be settled. Its invoice closes it for sales and counts (`409`) until HQ voids the invoice; a delivery counts in the month in which it is confirmed. HQ or the partner settles, **only HQ confirms the payment**.
+   - **Duplicate-Proof Royalty Billing**: Partial unique index `ux_royalty_active_period` + `pg_advisory_xact_lock` guarantee strictly **1 active invoice per `(store_id, period_ym)`** (`409 Conflict` under concurrent storms), with `FOR UPDATE`-locked transitions and RFC 4180 formula-safe CSV exports.
+   - **Money Is a Ledger**: Payments (also in parts), refunds, disputes, their rejection and voids are rows that are only added, each with who and when. An invoice is `PAID` when its entries add up to the amount due, and cannot be voided while money is held for it; a trigger enforces both. A repeated or outdated request is refused (`409`).
+   - **Closed Months**: Only a month that has ended (Asia/Ho_Chi_Minh) can be settled. Its invoice closes it for sales and counts (`409`) until HQ voids the invoice; a delivery counts in the month in which it is confirmed. HQ or the partner settles, **only HQ records the money**. The payment term of the partner sets the due date.
    - **Central Kitchen Replenishment**: Stores order raw ingredients (`MOQ >= 100`), HQ dispatches (`PENDING → DISPATCHED`), and `DELIVERED` locks the order `FOR UPDATE` to atomically credit `inventory_audits.received_qty` strictly once.
 
 4. **Transactional Outbox, Redpanda (Kafka) + Live SSE Streaming**
@@ -57,6 +58,7 @@ Architecture Decision Records:
 - [ADR-003: Separate Migrations, a Least-Privilege API Role and a Transactional Outbox](docs/adr/003-separate-migrations-least-privilege-and-outbox.md)
 - [ADR-004: Sessions in the Database and HQ Administration](docs/adr/004-database-sessions-and-hq-administration.md)
 - [ADR-005: A Catalog That Counts by Month, and Stored Analyses](docs/adr/005-catalog-by-month-and-stored-analyses.md)
+- [ADR-006: The History of an Invoice as a Ledger](docs/adr/006-invoice-history-as-a-ledger.md)
 
 ---
 
@@ -88,11 +90,11 @@ All 5 verification layers run cleanly against real **PostgreSQL 16**, real **Red
 
 | Layer | Suite | Verified Result |
 | :--- | :--- | :--- |
-| **Layer 1: Backend Unit + Coverage** | `apps/api/src/engines/engines.spec.ts` | **18 / 18 PASSED**, **`99.23%` stmt coverage** across `src/engines/` |
-| **Layer 2: Frontend Unit + Typecheck + Build** | `apps/web/src/lib/__tests__/*.test.ts` + `tsc --noEmit` + `next build` | **7 / 7 PASSED**, **0 TypeScript errors**, Next.js 15 standalone build (`119 kB` First Load JS) |
-| **Layer 3: Real PG16 FORCE RLS + Redpanda Integration** | `apps/api/tests/integration.spec.ts`, `rules.spec.ts`, `migrate.spec.ts`, `outbox.spec.ts`, `accounts.spec.ts`, `catalog.spec.ts` | **45 / 45 PASSED** — 10 RLS tables, cross-tenant writes refused by API and database, rights of `chaincore_app`, closed months, deliveries, bad input, sign-in limit, upgrade of an older database, lost connections, a hanging broker, lost confirmations, two API instances, accounts from creation to first sale, revoked sessions and streams, HQ-only administration, prices and recipes by month, stored analyses, BOM remediation + 1.5% rebate, royalty & supply lifecycles, CSV exports, RLS-scoped SSE |
-| **Layer 4: Concurrency Race & Pooled-RLS Stress** | `apps/api/tests/stress.spec.ts` | **4 / 4 PASSED** — 10-way royalty settle (`1×201`, `9×409`), 10-way pay + 10-way delivery (`1×200`, `9×409`, exact stock `70000 → 75000`), 15-way mixed-tenant pool storm (`0` leaks), sales racing with a settlement |
-| **Layer 5: Full-Stack Real Chromium E2E** | `apps/web/tests/chaincore.e2e.ts` | **5 / 5 PASSED** — JWT AuthGate + 3-tier FORCE RLS + cross-tenant write block, POS + BOM shrinkage remediation + Royalty settle & pay, Central Kitchen supply order + Redpanda stream, partner + store + account set up by HQ, forced password change, session ended by HQ, a new item with recipe from the catalog to its first sale and its end |
+| **Layer 1: Backend Unit + Coverage** | `apps/api/src/engines/engines.spec.ts` | **19 / 19 PASSED**, **`99.27%` stmt coverage** across `src/engines/` |
+| **Layer 2: Frontend Unit + Typecheck + Build** | `apps/web/src/lib/__tests__/*.test.ts` + `tsc --noEmit` + `next build` | **8 / 8 PASSED**, **0 TypeScript errors**, Next.js 15 standalone build (`122 kB` First Load JS) |
+| **Layer 3: Real PG16 FORCE RLS + Redpanda Integration** | `apps/api/tests/integration.spec.ts`, `rules.spec.ts`, `migrate.spec.ts`, `outbox.spec.ts`, `accounts.spec.ts`, `catalog.spec.ts`, `payments.spec.ts` | **51 / 51 PASSED** — 11 RLS tables, cross-tenant writes refused by API and database, rights of `chaincore_app`, closed months, deliveries, bad input, sign-in limit, upgrade of an older database, lost connections, a hanging broker, lost confirmations, two API instances, accounts from creation to first sale, revoked sessions and streams, HQ-only administration, prices and recipes by month, stored analyses, payments in parts, refunds, disputes and due dates, BOM remediation + 1.5% rebate, royalty & supply lifecycles, CSV exports, RLS-scoped SSE |
+| **Layer 4: Concurrency Race & Pooled-RLS Stress** | `apps/api/tests/stress.spec.ts` | **4 / 4 PASSED** — 10-way royalty settle (`1×201`, `9×409`), 10-way payment (`1×201`, `9×409`), 10-way delivery (`1×200`, `9×409`, exact stock `70000 → 75000`), 15-way mixed-tenant pool storm (`0` leaks), sales racing with a settlement |
+| **Layer 5: Full-Stack Real Chromium E2E** | `apps/web/tests/chaincore.e2e.ts` | **5 / 5 PASSED** — JWT AuthGate + 3-tier FORCE RLS + cross-tenant write block, POS + BOM shrinkage remediation + Royalty settle & payment in two parts, Central Kitchen supply order + Redpanda stream, partner + store + account set up by HQ, forced password change, session ended by HQ, a new item with recipe from the catalog to its first sale and its end |
 
 ---
 

@@ -38,6 +38,9 @@ export interface RoyaltyCsvRow {
   total_due_vnd: string | number;
   brand_compliant: boolean;
   max_shrinkage_pct: number;
+  due_on: string | null;
+  received_vnd: string | number;
+  outstanding_vnd: string | number;
 }
 
 export function exportRoyaltiesCsv(invoices: RoyaltyCsvRow[]): string {
@@ -57,6 +60,9 @@ export function exportRoyaltiesCsv(invoices: RoyaltyCsvRow[]): string {
       'total_due_vnd',
       'brand_compliant',
       'max_shrinkage_pct',
+      'due_on',
+      'received_vnd',
+      'outstanding_vnd',
     ],
     invoices.map((inv) => [
       inv.invoice_code,
@@ -73,6 +79,9 @@ export function exportRoyaltiesCsv(invoices: RoyaltyCsvRow[]): string {
       inv.total_due_vnd,
       inv.brand_compliant,
       inv.max_shrinkage_pct,
+      inv.due_on,
+      inv.received_vnd,
+      inv.outstanding_vnd,
     ]),
   );
 }
