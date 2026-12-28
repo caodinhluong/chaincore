@@ -74,6 +74,10 @@ describe('Migrations and the rights of the API role', () => {
       `SELECT id FROM sessions`,
       `INSERT INTO sessions (user_id, expires_at) VALUES (1, NOW())`,
       `DELETE FROM partners`,
+      `UPDATE bom_recipes SET effective_from = '2099-01'`,
+      `UPDATE ingredients SET unit = 'kg'`,
+      `DELETE FROM menu_items`,
+      `UPDATE invoice_analyses SET analysis = '{}'`,
       `DELETE FROM stores`,
       `DELETE FROM royalty_invoices`,
       `UPDATE royalty_invoices SET total_due_vnd = 0`,
@@ -109,6 +113,15 @@ describe('Migrations and the rights of the API role', () => {
       expect(await as(role, `DELETE FROM sessions`)).toBe(0);
       expect(await as(role, `UPDATE partners SET royalty_rate = 0`)).toBe(0);
       expect(await as(role, `UPDATE stores SET name = 'x'`)).toBe(0);
+      expect(await as(role, `UPDATE ingredients SET unit_cost_vnd = 0`)).toBe(0);
+      expect(await as(role, `UPDATE menu_item_prices SET retail_price_vnd = 0`)).toBe(0);
+      expect(await as(role, `UPDATE bom_recipes SET qty_per_unit = 0`)).toBe(0);
+      expect(await as(role, `INSERT INTO ingredients (code, name, unit, unit_cost_vnd) VALUES ('X', 'x', 'g', 1)`)).toBe('42501');
+      expect(
+        await as(role, `INSERT INTO bom_recipes (menu_item_id, ingredient_id, effective_from, qty_per_unit) VALUES (1, 4, '2099-01', 1)`),
+      ).toBe('42501');
+      expect(await as(role, `SELECT id FROM ingredients`)).toBe(4);
+      expect(await as(role, `DELETE FROM menu_item_prices`)).toBe(0);
       expect(await as(role, `INSERT INTO stores (partner_id, code, name, city, manager_name) VALUES (1, 'X', 'x', 'x', 'x')`)).toBe('42501');
       expect(
         await as(role, `INSERT INTO users (email, display_name, password_hash, role) VALUES ('x@x', 'x', 'x', 'HQ')`),
@@ -140,6 +153,16 @@ describe('Migrations and the rights of the API role', () => {
     await check(api);
   });
 
+  it('keeps the API from changing what applied to ended months, even as HQ', async () => {
+    const run = (sql: string) => api.withTenant(SYSTEM, (c) => c.query(sql)).then((r) => r.rowCount, (err) => err.code);
+    const values = `VALUES (1, 4, '2000-02', 1)`;
+    expect(await run(`UPDATE bom_recipes SET qty_per_unit = 1`)).toBe('CC001');
+    expect(await run(`DELETE FROM bom_recipes`)).toBe('CC001');
+    expect(await run(`INSERT INTO bom_recipes (menu_item_id, ingredient_id, effective_from, qty_per_unit) ${values}`)).toBe('CC001');
+    expect(await run(`UPDATE menu_item_prices SET retail_price_vnd = 1`)).toBe('CC001');
+    expect(await run(`DELETE FROM menu_item_prices`)).toBe('CC001');
+  });
+
   it('refuses a migration that was changed after it had been applied', async () => {
     await db.admin.query(`UPDATE schema_migrations SET checksum = 'other' WHERE name = $1`, [migrationFiles()[0]]);
     await expect(migrate(db, silent)).rejects.toThrow('was changed after it had been applied');
@@ -152,7 +175,15 @@ describe('Migrations and the rights of the API role', () => {
     await admin.query(fs.readFileSync(path.join(__dirname, '../migrations', migrationFiles()[0]), 'utf8'));
     await admin.query('GRANT ALL ON ALL TABLES IN SCHEMA public TO chaincore_app');
     await admin.query(`SELECT set_config('app.tenant_role', 'HQ', false)`);
+    // Prices were a column of the menu items then.
+    await admin.query(`CREATE TEMP TABLE menu_item_prices (menu_item_id INT, retail_price_vnd INT)`);
+    await admin.query(`ALTER TABLE menu_items ALTER COLUMN retail_price_vnd SET DEFAULT 0`);
     await seedDemoData(admin);
+    await admin.query(
+      `UPDATE menu_items m SET retail_price_vnd = p.retail_price_vnd FROM menu_item_prices p WHERE p.menu_item_id = m.id`,
+    );
+    await admin.query(`DROP TABLE pg_temp.menu_item_prices`);
+    await admin.query(`INSERT INTO menu_items (code, name, category, retail_price_vnd) VALUES ('MNU-FREE', 'Free', 'x', 0)`);
     await admin.query(
       `UPDATE inventory_audits SET opening_qty = 0, closing_qty = 0 WHERE store_id = 1 AND ingredient_id = 1 AND period_ym = $1`,
       [OPEN],
@@ -180,10 +211,17 @@ describe('Migrations and the rights of the API role', () => {
     expect((await admin.query(`SELECT period_ym FROM supply_orders`)).rows[0].period_ym).toBe(OPEN);
     const uncounted = await admin.query(`SELECT COUNT(*)::int AS n FROM inventory_audits WHERE closing_qty IS NULL`);
     expect(uncounted.rows[0].n).toBe(1);
+    expect(warnings.join('\n')).toContain('not sold until HQ gives them a price: MNU-FREE');
     expect(warnings.join('\n')).toContain('disabled until HQ gives them one: saigon@chaincore.dev');
     const repaired = await admin.query(`SELECT email, partner_id, disabled_at IS NOT NULL AS off FROM users ORDER BY id`);
     expect(repaired.rows.filter((u) => u.off).map((u) => u.email)).toEqual(['saigon@chaincore.dev']);
     expect(repaired.rows.find((u) => u.email === 'han01@chaincore.dev').partner_id).toBe(2);
+
+    // Every recipe and price goes on as it was, for all months.
+    const prices = await admin.query(`SELECT effective_from, retail_price_vnd FROM menu_item_prices ORDER BY menu_item_id`);
+    expect(prices.rows).toEqual([62_000, 68_000, 48_000, 0].map((p) => ({ effective_from: '2000-01', retail_price_vnd: p })));
+    const recipes = await admin.query(`SELECT DISTINCT effective_from FROM bom_recipes`);
+    expect(recipes.rows).toEqual([{ effective_from: '2000-01' }]);
 
     const upgraded = await connectApi(old.appUrl);
     // HQ can still get rid of an invoice for a month that does not exist.

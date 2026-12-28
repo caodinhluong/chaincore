@@ -18,7 +18,9 @@ import { escapeCsvCell, exportBomVarianceCsv, exportRoyaltiesCsv } from './csv.e
 import {
   code,
   email,
+  given,
   newPassword,
+  periodFromNow,
   periodUpToNow,
   positiveInt,
   quantity,
@@ -121,6 +123,7 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
         expect(res.totalVarianceCostVnd).toBe(60 * 120);
       }
       expect(computeBomVariance([], recipes, []).brandCompliant).toBe(false);
+      expect(computeBomVariance([{ menuItemId: 1, qtySold: 1 }], [], []).brandCompliant).toBe(false);
     });
 
     it('raises an alert for stock that disappears without any sale', () => {
@@ -262,6 +265,17 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
       for (const bad of ['2027-01', '2099-01', 'abc', '', ['2026-11', '2026-10']]) {
         expect(() => periodUpToNow(bad, now)).toThrow();
       }
+    });
+
+    it('lets the catalog change from the running month on, at most a year ahead', () => {
+      const now = new Date('2026-12-27T00:00:00Z');
+      expect(periodFromNow(undefined, 'from', now)).toBe('2026-12');
+      expect(periodFromNow('2027-12', 'from', now)).toBe('2027-12');
+      for (const bad of ['2026-11', '2028-01', '2206-01', 'abc', '', 202612]) {
+        expect(() => periodFromNow(bad, 'from', now)).toThrow(/from must/);
+      }
+      expect(given({}, 'x', () => 1)).toBeNull();
+      expect(given({ x: null }, 'x', () => 1)).toBe(1);
     });
 
     it('refuses what the database could not store, and fields it does not know', () => {

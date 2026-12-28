@@ -155,13 +155,32 @@ export interface AdminData {
   users: AdminUser[];
 }
 
-export type AdminKind = "partners" | "stores" | "users";
+export type AdminKind = "partners" | "stores" | "users" | "ingredients" | "menu-items";
 
 export const fetchAdmin = () => apiFetch<AdminData>("/v1/admin");
 
 /** Adds a row, or changes the one with the id. A new account comes with a password that is shown once. */
 export const saveAdmin = (kind: AdminKind, id: number | null, body: Record<string, unknown>) =>
   send<{ temporaryPassword?: string }>(id ? "PATCH" : "POST", `/v1/admin/${kind}${id ? `/${id}` : ""}`, body);
+
+/** null takes the ingredient out of the recipe. */
+export const setRecipeLine = (line: {
+  menuItemId: number;
+  ingredientId: number;
+  qtyPerUnit: number | null;
+  effectiveFrom: string;
+}) => send<unknown>("PATCH", "/v1/catalog/bom", line);
+
+/** null stops the sale. */
+export const setPrice = (menuItemId: number, retailPriceVnd: number | null, effectiveFrom: string) =>
+  send<unknown>("PATCH", `/v1/admin/menu-items/${menuItemId}/price`, { retailPriceVnd, effectiveFrom });
+
+/** Withdraws what is planned from a month on: the price of an item, or one ingredient of its recipe. */
+export const withdrawPlan = (menuItemId: number, ingredientId: number | null, from: string) =>
+  send<void>(
+    "DELETE",
+    ingredientId ? `/v1/catalog/bom/${menuItemId}/${ingredientId}/${from}` : `/v1/admin/menu-items/${menuItemId}/price/${from}`,
+  );
 
 export const resetPassword = (id: number) =>
   send<{ temporaryPassword: string }>("POST", `/v1/admin/users/${id}/reset-password`);
@@ -176,24 +195,46 @@ export interface StoreRow {
   manager_name: string;
 }
 
+export interface RecipeRow {
+  menu_item_id: number;
+  menu_name: string;
+  ingredient_id: number;
+  ingredient_code: string;
+  ingredient_name: string;
+  unit: string;
+  unit_cost_vnd: number;
+  /** 0: taken out of the recipe */
+  qty_per_unit: number;
+  effective_from: string;
+}
+
+/** From a month on, until a newer one. 0: not sold */
+export interface MenuPrice {
+  menu_item_id: number;
+  effective_from: string;
+  retail_price_vnd: number;
+}
+
 export interface CatalogResponse {
-  menuItems: Array<{ id: number; code: string; name: string; category: string; retail_price_vnd: number }>;
-  ingredients: Array<{ id: number; code: string; name: string; unit: string; unit_cost_vnd: number }>;
-  bomRecipes: Array<{
-    menu_item_id: number;
-    menu_name: string;
-    ingredient_id: number;
-    ingredient_code: string;
-    ingredient_name: string;
-    unit: string;
-    unit_cost_vnd: number;
-    qty_per_unit: number;
+  menuItems: Array<{
+    id: number;
+    code: string;
+    name: string;
+    category: string;
+    /** This month, 0 when it is not sold. */
+    retail_price_vnd: number;
   }>;
+  menuPrices: MenuPrice[];
+  ingredients: Array<{ id: number; code: string; name: string; unit: string; unit_cost_vnd: number; active: boolean }>;
+  bomRecipes: RecipeRow[];
+  plannedRecipes: RecipeRow[];
 }
 
 export interface BomVarianceResponse {
   store: StoreRow & { royalty_rate: number; marketing_rate: number; min_royalty_floor_vnd: string };
   period: string;
+  /** The numbers of the settlement, not of today's costs, names and rates. */
+  storedAtSettlement: boolean;
   audits: Array<{
     ingredientId: number;
     openingQty: number;

@@ -10,7 +10,7 @@ Relying purely on application-level `WHERE store_id = $1` filters is fragile: a 
 4. **One Owner per Store**: A policy sees only its own columns, so on its own it would let a partner write `(own partner_id, rival store_id)`. Composite foreign keys `(store_id, partner_id) → stores (id, partner_id)` on `pos_sales`, `inventory_audits`, `royalty_invoices` and `supply_orders` make that pair impossible (`23503`).
 5. **The API Never Takes a Partner From the Request**: `requireStore` reads the store through RLS and uses its owner. A hidden store answers `404`, like one that does not exist.
 
-6. **Few Rights**: Grants are per table and column. The API can move an invoice to another status but not change its amounts, and it can delete nothing but sent outbox rows and sessions. It can write password hashes and never read them; sign-in and sessions use `SECURITY DEFINER` functions (`auth_*`), each for one account or session.
+6. **Few Rights**: Grants are per table and column. The API can move an invoice to another status but not change its amounts, and it can delete nothing but sent outbox rows, sessions and plans for later months. It can write password hashes and never read them; sign-in and sessions use `SECURITY DEFINER` functions (`auth_*`), each for one account or session.
 
 RLS trusts `app.tenant_role`, which the API sets from the account of the session. It protects against a forgotten filter, not against somebody who can run SQL as `chaincore_app`: they can call themselves HQ.
 
@@ -23,6 +23,12 @@ RLS trusts `app.tenant_role`, which the API sets from the account of the session
 - `users` and `sessions` have RLS without `FORCE`: the functions run as the owner and must see every account. In `partners`, `stores`, `users` and `sessions` only HQ can write.
 - An account that is enabled needs the scope of its role (`users_scope_check`). To delete a store or partner by SQL, disable or move its accounts first.
 - The browser keeps the token in `localStorage` and sends it as a header, also for the live stream, which it reads with `fetch` because `EventSource` cannot send headers.
+
+### The catalog
+
+- `ingredients`, `menu_items`, `menu_item_prices` and `bom_recipes` are the same for everybody. Every role reads them, and policies let only HQ write them. They have RLS without `FORCE`, like `users`.
+- Changes run like those of `/v1/admin`: under the advisory lock `76998`, after another look at the session.
+- `invoice_analyses` follows its invoice: who may see the invoice sees the analysis, and only a settlement by HQ or the partner adds one.
 
 ### Migrations
 
@@ -41,13 +47,21 @@ $$\text{Variance\%}_i = \frac{\text{Actual}_i - \text{Theoretical}_i}{\text{Theo
 - No count for a recipe ingredient: `MISSING_AUDIT`. A delivery alone leaves `closing_qty` empty, which is not a count.
 - Nothing sold but stock used up: `UNEXPECTED_USAGE` (also raises the alert).
 
-A store is compliant only without any of these and with a peak variance of at most 5%.
+A store is compliant only without any of these and with a peak variance of at most 5%. Sales in a month without any recipe cannot be checked and earn no rebate either.
+
+$R_{m,i}$ is the recipe of month $p$. An item that is not sold in $p$ does not make a store count its ingredients, unless the store has sales of it.
 
 ### Months
 
 A period is a month `YYYY-MM` in Asia/Ho_Chi_Minh. The active (not `VOIDED`) invoice of a month closes it: sales and counts answer `409`. Everything that books into a month takes the shared advisory lock `77000 + storeId`, a settlement takes it exclusively, so a sale is either in the invoice or refused. A delivery is booked into the month in which it is confirmed, whatever month the order names.
 
 Earlier releases could settle a month that was still running. HQ may void such an invoice even when it is paid; otherwise a paid invoice is final.
+
+### Prices, recipes and months
+
+`menu_item_prices` and `bom_recipes` have a column `effective_from`. The row with the latest month up to $p$ applies to $p$; 0 means not sold, or taken out. A sale takes the price of its own month, also when it is entered later. The trigger `keep_ended_months` lets the API write only the running month and later ones, and withdraw only later ones.
+
+Costs, names and rates have no month and apply to everything that is not settled. A settlement stores its analysis in `invoice_analyses`; the analysis and its CSV of a settled month come from there until the invoice is voided. Invoices of releases before this one have none and are calculated with today's costs and rates (`storedAtSettlement: false`).
 
 ## 3. Events
 

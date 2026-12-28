@@ -1,3 +1,4 @@
+import type { MenuPrice } from "./api";
 export type TenantRole = "HQ" | "PARTNER" | "STORE";
 
 export function canSettle(role?: TenantRole | null): boolean {
@@ -26,6 +27,18 @@ export function recentPeriods(count: number, now: Date = new Date()): string[] {
   return Array.from({ length: count }, (_, i) => new Date(Date.UTC(year, month - 1 - i)).toISOString().slice(0, 7));
 }
 
+/** The running month and those after it. */
+export function comingPeriods(count: number, now: Date = new Date()): string[] {
+  const [year, month] = currentPeriod(now).split("-").map(Number);
+  return Array.from({ length: count }, (_, i) => new Date(Date.UTC(year, month - 1 + i)).toISOString().slice(0, 7));
+}
+
+/** The price that applies in a month, 0 when the item is not sold then. */
+export function priceIn(prices: MenuPrice[], menuItemId: number, month: string): number {
+  const known = prices.filter((p) => p.menu_item_id === menuItemId && p.effective_from <= month);
+  return known.sort((a, b) => b.effective_from.localeCompare(a.effective_from))[0]?.retail_price_vnd ?? 0;
+}
+
 /** Set only in a build made for the demo, see AuthGate. */
 export const DEMO_BUILD = process.env.NEXT_PUBLIC_DEMO_LOGIN === "true";
 
@@ -39,6 +52,7 @@ export type VarianceStatus =
 /** Why a store gets the rebate or not, in one label. */
 export function complianceLabel(compliant: boolean, statuses: VarianceStatus[]): string {
   if (compliant) return "BRAND COMPLIANT (Earns 1.5% Rebate)";
+  if (statuses.length === 0) return "NO RECIPES (No Rebate)";
   if (statuses.includes("MISSING_AUDIT")) return "STOCK COUNT MISSING (No Rebate)";
   if (statuses.includes("UNDER_PORTION_ALERT") && !statuses.some((s) => s === "SHRINKAGE_ALERT" || s === "UNEXPECTED_USAGE")) {
     return "UNDER-PORTIONED (Rebate Forfeited)";

@@ -24,10 +24,10 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
     await ctx?.stop();
   }, 30_000);
 
-  it('1. verifies PostgreSQL 16 FORCE RLS policies (9 tables), NOSUPERUSER app role, Redpanda connection & JWT auth', async () => {
+  it('1. verifies PostgreSQL 16 FORCE RLS policies (10 tables), NOSUPERUSER app role, Redpanda connection & JWT auth', async () => {
     const health = await api('/health');
     expect(health.status).toBe(200);
-    expect(health.data.rlsProtectedTables).toBe(9);
+    expect(health.data.rlsProtectedTables).toBe(10);
     expect(health.data.appRole).toBe('chaincore_app');
     expect(health.data.appRoleIsSuperuser).toBe(false);
     expect(health.data.appRoleBypassRls).toBe(false);

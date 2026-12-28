@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import AdminPanel from "@/components/AdminPanel";
 import AuthGate from "@/components/AuthGate";
+import CatalogPanel from "@/components/CatalogPanel";
 import PasswordForm from "@/components/PasswordForm";
 import {
   createSupplyOrder,
@@ -58,6 +59,7 @@ import {
   DEMO_BUILD,
   invoiceStatusBadgeClass,
   isHq as isHqRole,
+  priceIn,
   recentPeriods,
   supplyStatusBadgeClass,
   varianceTone,
@@ -76,24 +78,25 @@ export default function ChainCoreConsole() {
   const [invoices, setInvoices] = useState<RoyaltyInvoiceRow[]>([]);
   const [supplyOrders, setSupplyOrders] = useState<SupplyOrderRow[]>([]);
   const [events, setEvents] = useState<StreamEventRow[]>([]);
+  const [masterDataVersion, setMasterDataVersion] = useState(0);
   const [redpandaUp, setRedpandaUp] = useState(false);
 
   // Quick POS sale form state
-  const [posMenuId, setPosMenuId] = useState<number>(1);
+  const [posMenuChoice, setPosMenuId] = useState<number | null>(null);
   const [posQty, setPosQty] = useState<number>(20);
 
-  // Physical audit remediation form state (default ingredientId 3 = ING-PEARL)
-  const [auditIngId, setAuditIngId] = useState<number>(3);
+  // Physical audit remediation form state
+  const [auditIngChoice, setAuditIngId] = useState<number | null>(null);
   const [auditOpening, setAuditOpening] = useState<number>(0);
   const [auditClosing, setAuditClosing] = useState<number>(0);
 
   // Central Kitchen supply order form state
   const [supplyStoreId, setSupplyStoreId] = useState<number>(1);
-  const [supplyIngId, setSupplyIngId] = useState<number>(1);
+  const [supplyIngChoice, setSupplyIngId] = useState<number | null>(null);
   const [supplyQty, setSupplyQty] = useState<number>(1000);
   const [supplyNotes, setSupplyNotes] = useState<string>("Scheduled Central Kitchen restock");
 
-  const [tab, setTab] = useState<"bom" | "royalties" | "supply" | "events" | "admin">("bom");
+  const [tab, setTab] = useState<"bom" | "royalties" | "supply" | "events" | "catalog" | "admin">("bom");
   const [sseState, setSseState] = useState<"CONNECTING" | "LIVE" | "OFFLINE">("OFFLINE");
   const [lastLiveTopic, setLastLiveTopic] = useState<string | null>(null);
   const [passwordOpen, setPasswordOpen] = useState(false);
@@ -110,6 +113,13 @@ export default function ChainCoreConsole() {
   const closingInvoice = invoices.find(
     (i) => i.store_id === selectedStoreId && i.period_ym === period && i.status !== "VOIDED",
   );
+  const menuOnSale = (catalog?.menuItems ?? []).filter((m) => priceIn(catalog?.menuPrices ?? [], m.id, period) > 0);
+  const orderable = (catalog?.ingredients ?? []).filter((i) => i.active);
+  // A choice that is gone is 0, never another entry: a click must not record something nobody chose.
+  const available = (list: Array<{ id: number }>, id: number | null) => list.find((x) => x.id === id)?.id ?? 0;
+  const posMenuId = available(menuOnSale, posMenuChoice);
+  const supplyIngId = available(orderable, supplyIngChoice);
+  const auditIngId = available(catalog?.ingredients ?? [], auditIngChoice);
   const auditRow = bom?.audits.find((a) => a.ingredientId === auditIngId);
 
   useEffect(() => {
@@ -199,6 +209,12 @@ export default function ChainCoreConsole() {
     if (session) refreshAll();
   }, [session, refreshAll]);
 
+  // Rates, costs and recipes are part of the analysis of a store.
+  const handleMasterDataChanged = async () => {
+    await refreshAll();
+    setMasterDataVersion((v) => v + 1);
+  };
+
   useEffect(() => {
     if (!session || session.user.mustChangePassword || !selectedStoreId) return;
     let current = true;
@@ -211,7 +227,16 @@ export default function ChainCoreConsole() {
     return () => {
       current = false;
     };
-  }, [session, selectedStoreId, period]);
+    // Voiding an invoice opens the month again, with the costs, names and rates of today.
+  }, [session, selectedStoreId, period, masterDataVersion, closingInvoice?.id]);
+
+  // The forms start with the first entry, the count with what needs attention most. Later data must not change them.
+  const firstMenuId = menuOnSale[0]?.id ?? null;
+  const firstOrderableId = orderable[0]?.id ?? null;
+  const firstCountId = bom ? (bom.explosion.rows[0]?.ingredientId ?? catalog?.ingredients[0]?.id ?? null) : null;
+  useEffect(() => setPosMenuId((prev) => prev ?? firstMenuId), [firstMenuId]);
+  useEffect(() => setSupplyIngId((prev) => prev ?? firstOrderableId), [firstOrderableId]);
+  useEffect(() => setAuditIngId((prev) => prev ?? firstCountId), [firstCountId]);
 
   // The count form starts from what is stored for the chosen ingredient, never from the numbers of another one.
   // It does not depend on `bom` itself: a reload with the same numbers must not wipe what is being typed.
@@ -680,6 +705,18 @@ export default function ChainCoreConsole() {
             {isHq && (
               <button
                 type="button"
+                data-testid="tab-catalog"
+                onClick={() => setTab("catalog")}
+                className={`rounded-lg px-3.5 py-2 font-semibold transition ${
+                  tab === "catalog" ? "bg-fuchsia-600 text-white" : "bg-slate-900 text-slate-300 hover:bg-slate-800"
+                }`}
+              >
+                Catalog
+              </button>
+            )}
+            {isHq && (
+              <button
+                type="button"
                 data-testid="tab-admin"
                 onClick={() => setTab("admin")}
                 className={`rounded-lg px-3.5 py-2 font-semibold transition ${
@@ -811,6 +848,8 @@ export default function ChainCoreConsole() {
                         <p data-testid="period-closed" className="mt-1 text-xs text-amber-300">
                           Closed by invoice {closingInvoice.invoice_code}. HQ has to void it before sales or counts can
                           change.
+                          {!bom.storedAtSettlement &&
+                            " It was settled before analyses were kept, so this one uses the costs and rates of today."}
                         </p>
                       )}
                     </div>
@@ -928,11 +967,13 @@ export default function ChainCoreConsole() {
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         <select
+                          data-testid="select-pos-item"
                           value={posMenuId}
                           onChange={(e) => setPosMenuId(Number(e.target.value))}
                           className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
                         >
-                          {(catalog?.menuItems ?? []).map((m) => (
+                          {!posMenuId && <option value={0}>Choose…</option>}
+                          {menuOnSale.map((m) => (
                             <option key={m.id} value={m.id}>
                               {m.code} — {m.name}
                             </option>
@@ -950,7 +991,7 @@ export default function ChainCoreConsole() {
                         <button
                           type="submit"
                           data-testid="btn-record-pos"
-                          disabled={busy || Boolean(closingInvoice)}
+                          disabled={busy || Boolean(closingInvoice) || !posMenuId}
                           className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-500 disabled:opacity-50"
                         >
                           Record POS
@@ -973,6 +1014,7 @@ export default function ChainCoreConsole() {
                           onChange={(e) => setAuditIngId(Number(e.target.value))}
                           className="col-span-2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
                         >
+                          {!auditIngId && <option value={0}>Choose…</option>}
                           {(catalog?.ingredients ?? []).map((ing) => (
                             <option key={ing.id} value={ing.id}>
                               {ing.code} — {ing.name} ({ing.unit})
@@ -1010,7 +1052,7 @@ export default function ChainCoreConsole() {
                           <button
                             type="submit"
                             data-testid="btn-submit-audit"
-                            disabled={busy || Boolean(closingInvoice)}
+                            disabled={busy || Boolean(closingInvoice) || !auditIngId}
                             className="w-full rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-500 disabled:opacity-50"
                           >
                             Update Audit
@@ -1149,7 +1191,8 @@ export default function ChainCoreConsole() {
                   onChange={(e) => setSupplyIngId(Number(e.target.value))}
                   className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                 >
-                  {(catalog?.ingredients ?? []).map((ing) => (
+                  {!supplyIngId && <option value={0}>Choose…</option>}
+                  {orderable.map((ing) => (
                     <option key={ing.id} value={ing.id}>
                       {ing.code} — {ing.name} ({fmtVND(ing.unit_cost_vnd)}/{ing.unit})
                     </option>
@@ -1167,7 +1210,7 @@ export default function ChainCoreConsole() {
                 <button
                   type="submit"
                   data-testid="btn-create-supply"
-                  disabled={busy}
+                  disabled={busy || !supplyIngId || stores.length === 0}
                   className="rounded-lg bg-fuchsia-600 px-4 py-2 text-xs font-bold text-white hover:bg-fuchsia-500 disabled:opacity-50"
                 >
                   Create Supply Order
@@ -1298,7 +1341,8 @@ export default function ChainCoreConsole() {
           </div>
         )}
 
-        {tab === "admin" && isHq && <AdminPanel ownId={session.user.id} onChanged={refreshAll} />}
+        {tab === "catalog" && isHq && catalog && <CatalogPanel catalog={catalog} onChanged={handleMasterDataChanged} />}
+        {tab === "admin" && isHq && <AdminPanel ownId={session.user.id} onChanged={handleMasterDataChanged} />}
       </main>
     </div>
   );

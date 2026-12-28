@@ -11,7 +11,6 @@ import {
   NotFoundException,
   Param,
   ParseIntPipe,
-  Patch,
   Post,
   Put,
   Query,
@@ -20,9 +19,10 @@ import {
 import type { Response } from 'express';
 import type { PoolClient } from 'pg';
 import { AuthService, toTenant } from './auth.service';
+import { PRICES_IN_MONTH_SQL, RECIPES_IN_MONTH_SQL } from './db/recipes';
 import { RlsDbService, SETTLED_EARLY_SQL, SYSTEM } from './db/rls.service';
 import { type AuthClaims, canSettleRoyalty, isHqRole } from './engines/auth.engine';
-import { BomRecipeLine, computeBomVariance } from './engines/bom.engine';
+import { type BomExplosionSummary, type BomRecipeLine, computeBomVariance, type PhysicalAuditRecord } from './engines/bom.engine';
 import { exportBomVarianceCsv, exportRoyaltiesCsv } from './engines/csv.engine';
 import { periodUpToNow, positiveInt, quantity, readBody, text } from './engines/input.engine';
 import { currentPeriod } from './engines/period.engine';
@@ -37,6 +37,14 @@ import { SseEventService } from './events/sse.service';
 import { KafkaStreamService } from './kafka/kafka.service';
 
 /** One advisory lock per store: whoever settles a month holds it alone, whoever books into a month shares it. */
+/** What the numbers of a store say about a month. */
+interface Analysis {
+  rates: { royalty_rate: number; marketing_rate: number; min_royalty_floor_vnd: string };
+  audits: PhysicalAuditRecord[];
+  explosion: BomExplosionSummary;
+  royaltyPreview: ReturnType<typeof computeRoyaltySettlement>;
+}
+
 const storeLockKey = (storeId: number) => 77000 + storeId;
 
 @Controller()
@@ -81,7 +89,11 @@ export class AppController {
     }
   }
 
-  private async computeStoreAnalysis(client: PoolClient, storeId: number, period: string) {
+  private async computeStoreAnalysis(
+    client: PoolClient,
+    storeId: number,
+    period: string,
+  ): Promise<{ store: any; period: string; storedAtSettlement: boolean } & Analysis> {
     const storeRes = await client.query(
       `SELECT s.*, p.name AS partner_name, p.royalty_rate, p.marketing_rate, p.min_royalty_floor_vnd
        FROM stores s JOIN partners p ON p.id = s.partner_id WHERE s.id = $1`,
@@ -91,16 +103,32 @@ export class AppController {
       throw new NotFoundException(`Store ${storeId} not found or hidden by PostgreSQL RLS`);
     }
 
+    // A settled month stays as it was settled. Invoices of earlier releases have no analysis.
+    const settled = await client.query(
+      `SELECT a.analysis FROM royalty_invoices i JOIN invoice_analyses a ON a.invoice_id = i.id
+       WHERE i.store_id = $1 AND i.period_ym = $2 AND i.status <> 'VOIDED'`,
+      [storeId, period],
+    );
+    if (settled.rows.length > 0) {
+      const analysis: Analysis = settled.rows[0].analysis;
+      return { ...analysis, store: { ...storeRes.rows[0], ...analysis.rates }, period, storedAtSettlement: true };
+    }
+
     const salesRes = await client.query(
       `SELECT menu_item_id, SUM(qty_sold)::bigint AS qty_sold, SUM(gross_vnd)::bigint AS gross_vnd, SUM(promo_discount_vnd)::bigint AS promo_vnd
        FROM pos_sales WHERE store_id = $1 AND period_ym = $2 GROUP BY menu_item_id`,
       [storeId, period],
     );
 
-    const recipeRes = await client.query(`
-      SELECT r.menu_item_id, r.ingredient_id, i.code AS ingredient_code, i.name AS ingredient_name, i.unit, i.unit_cost_vnd, r.qty_per_unit
-      FROM bom_recipes r JOIN ingredients i ON i.id = r.ingredient_id
-    `);
+    // An item that is not sold in that month does not make a store count its ingredients, unless there are sales.
+    const recipeRes = await client.query(
+      `SELECT r.menu_item_id, r.ingredient_id, i.code AS ingredient_code, i.name AS ingredient_name, i.unit, i.unit_cost_vnd, r.qty_per_unit
+       FROM (${RECIPES_IN_MONTH_SQL}) r
+       JOIN ingredients i ON i.id = r.ingredient_id
+       LEFT JOIN (${PRICES_IN_MONTH_SQL}) p ON p.menu_item_id = r.menu_item_id
+       WHERE r.qty_per_unit > 0 AND (p.retail_price_vnd > 0 OR r.menu_item_id = ANY ($2::int[]))`,
+      [period, salesRes.rows.map((s) => s.menu_item_id)],
+    );
 
     const auditRes = await client.query(
       `SELECT ingredient_id, opening_qty, received_qty, closing_qty
@@ -144,7 +172,9 @@ export class AppController {
       brandCompliant: explosion.brandCompliant,
     });
 
-    return { store, period, audits, explosion, royaltyPreview };
+    const { royalty_rate, marketing_rate, min_royalty_floor_vnd } = store;
+    const rates = { royalty_rate, marketing_rate, min_royalty_floor_vnd };
+    return { store, period, storedAtSettlement: false, rates, audits, explosion, royaltyPreview };
   }
 
   @Get('/health')
@@ -199,53 +229,6 @@ export class AppController {
     });
   }
 
-  @Get('/v1/catalog')
-  async getCatalog(@Headers() headers: Record<string, string | undefined>) {
-    await this.auth.require(headers);
-    const items = await this.db.appPool.query(`SELECT * FROM menu_items ORDER BY id`);
-    const ings = await this.db.appPool.query(`SELECT * FROM ingredients ORDER BY id`);
-    const recipes = await this.db.appPool.query(`
-      SELECT r.menu_item_id, m.name AS menu_name, r.ingredient_id, i.code AS ingredient_code, i.name AS ingredient_name, i.unit, i.unit_cost_vnd, r.qty_per_unit
-      FROM bom_recipes r
-      JOIN menu_items m ON m.id = r.menu_item_id
-      JOIN ingredients i ON i.id = r.ingredient_id
-      ORDER BY r.menu_item_id, r.ingredient_id
-    `);
-    return {
-      menuItems: items.rows,
-      ingredients: ings.rows,
-      bomRecipes: recipes.rows,
-    };
-  }
-
-  @Patch('/v1/catalog/bom')
-  async updateBomRecipe(
-    @Body() rawBody: unknown,
-    @Headers() headers: Record<string, string | undefined>,
-  ) {
-    const claims = await this.auth.require(headers);
-    if (!isHqRole(claims.role)) {
-      throw new ForbiddenException('Only Franchisor HQ can modify standardized BOM recipes');
-    }
-    const body = readBody(rawBody, ['menuItemId', 'ingredientId', 'qtyPerUnit']);
-    const menuItemId = positiveInt(body, 'menuItemId');
-    const ingredientId = positiveInt(body, 'ingredientId');
-    const qty = quantity(body, 'qtyPerUnit');
-    if (qty === 0) throw new BadRequestException('qtyPerUnit must be more than 0');
-    const res = await this.db.withTenant(toTenant(claims), (client) =>
-      client.query(
-        `UPDATE bom_recipes SET qty_per_unit = $3
-         WHERE menu_item_id = $1 AND ingredient_id = $2
-         RETURNING *`,
-        [menuItemId, ingredientId, qty],
-      ),
-    );
-    if (res.rows.length === 0) {
-      throw new NotFoundException('BOM recipe entry not found');
-    }
-    return { recipe: res.rows[0] };
-  }
-
   @Get('/v1/stores/:storeId/bom-variance')
   async getBomVariance(
     @Param('storeId', ParseIntPipe) storeId: number,
@@ -296,15 +279,21 @@ export class AppController {
     const sale = await this.change(claims, async (client) => {
       const store = await this.requireStore(client, storeId);
       await this.requireOpenPeriod(client, storeId, periodYm);
-      const menu = await client.query(`SELECT retail_price_vnd FROM menu_items WHERE id = $1`, [menuItemId]);
+      const menu = await client.query(
+        `SELECT m.code, p.retail_price_vnd
+         FROM menu_items m LEFT JOIN (${PRICES_IN_MONTH_SQL}) p ON p.menu_item_id = m.id WHERE m.id = $2`,
+        [periodYm, menuItemId],
+      );
       if (menu.rows.length === 0) {
         throw new NotFoundException(`Menu item ${menuItemId} not found`);
       }
+      const { code, retail_price_vnd: price } = menu.rows[0];
+      if (!price) throw new ConflictException(`${code} is not sold in ${periodYm}`);
       const res = await client.query(
         `INSERT INTO pos_sales (partner_id, store_id, period_ym, menu_item_id, qty_sold, gross_vnd, promo_discount_vnd)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING *`,
-        [store.partnerId, storeId, periodYm, menuItemId, qtySold, Number(menu.rows[0].retail_price_vnd) * qtySold, promo],
+        [store.partnerId, storeId, periodYm, menuItemId, qtySold, Number(price) * qtySold, promo],
       );
       const inserted = res.rows[0];
       await this.kafka.enqueue(client, 'chaincore.pos.recorded', `store-${storeId}`, {
@@ -432,6 +421,11 @@ export class AppController {
           analysis.explosion.maxShrinkagePct,
         ],
       );
+      const { rates, audits, explosion, royaltyPreview } = analysis;
+      await client.query(`INSERT INTO invoice_analyses (invoice_id, analysis) VALUES ($1, $2)`, [
+        res.rows[0].id,
+        JSON.stringify({ rates, audits, explosion, royaltyPreview }),
+      ]);
       await this.kafka.enqueue(client, 'chaincore.royalty.settled', code, {
         action: 'ISSUED',
         invoiceCode: code,
@@ -671,7 +665,7 @@ export class AppController {
     });
 
     const catalogRes = await this.db.appPool.query(
-      `SELECT id, code, name, unit, unit_cost_vnd FROM ingredients ORDER BY id`,
+      `SELECT id, code, name, unit, unit_cost_vnd FROM ingredients WHERE active ORDER BY id`,
     );
     let calculated;
     try {

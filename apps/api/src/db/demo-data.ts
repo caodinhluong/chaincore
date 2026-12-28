@@ -84,11 +84,12 @@ export async function seedDemoData(c: ClientBase): Promise<void> {
 
     // 3 Signature Menu Items
     await c.query(`
-      INSERT INTO menu_items (code, name, category, retail_price_vnd) VALUES
-      ('MNU-01', 'Signature Brown Sugar Oolong Milk Tea (L)', 'Milk Tea', 62000),
-      ('MNU-02', 'Uji Matcha Cream Cheese Latte (L)', 'Matcha', 68000),
-      ('MNU-03', 'Classic Cold-Brew Oolong (L)', 'Brewed Tea', 48000)
+      INSERT INTO menu_items (code, name, category) VALUES
+      ('MNU-01', 'Signature Brown Sugar Oolong Milk Tea (L)', 'Milk Tea'),
+      ('MNU-02', 'Uji Matcha Cream Cheese Latte (L)', 'Matcha'),
+      ('MNU-03', 'Classic Cold-Brew Oolong (L)', 'Brewed Tea')
     `);
+    await c.query(`INSERT INTO menu_item_prices (menu_item_id, retail_price_vnd) VALUES (1, 62000), (2, 68000), (3, 48000)`);
 
     // HQ BOM Recipes
     await c.query(`
@@ -137,7 +138,7 @@ export async function resetToDemoData(c: ClientBase): Promise<void> {
   await c.query(`
     TRUNCATE TABLE
       event_outbox, stream_events_log, supply_order_items, supply_orders, royalty_invoices, inventory_audits,
-      pos_sales, bom_recipes, menu_items, ingredients, users, stores, partners
+      pos_sales, bom_recipes, menu_item_prices, menu_items, ingredients, users, stores, partners
     RESTART IDENTITY CASCADE
   `);
   await c.query(`ALTER SEQUENCE royalty_invoice_seq RESTART WITH 1`);
