@@ -64,6 +64,15 @@ export function email(body: Body, field: string): string {
   return value;
 }
 
+/** A limit in percent. Differences are rounded to one decimal, so a limit with more would never be met exactly. */
+export function percent(body: Body, field: string): number {
+  const value = quantity(body, field);
+  if (value > 50 || Math.round(value * 10) / 10 !== value) {
+    throw new BadRequestException(`${field} must be a percentage from 0 to 50 with at most one decimal`);
+  }
+  return value;
+}
+
 /** A share such as 0.06 for 6 %. */
 export function rate(body: Body, field: string): number {
   const value = quantity(body, field);

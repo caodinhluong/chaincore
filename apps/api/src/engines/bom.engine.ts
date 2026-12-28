@@ -6,6 +6,10 @@ export interface BomRecipeLine {
   unit: string;
   unitCostVnd: number;
   qtyPerUnit: number;
+  /** Above this difference, in both directions, there is an alert. */
+  alertPct: number;
+  /** Up to this one the store still earns the rebate. Never more than alertPct. */
+  rebatePct: number;
 }
 
 export interface PosSaleRecord {
@@ -40,6 +44,9 @@ export interface BomVarianceRow {
   variancePct: number | null;
   varianceCostVnd: number | null;
   status: VarianceStatus;
+  /** Missing in analyses that were stored by an earlier release: 8 and 5. */
+  alertPct: number;
+  rebatePct: number;
 }
 
 export interface BomExplosionSummary {
@@ -56,7 +63,7 @@ export interface BomExplosionSummary {
 /**
  * Explodes menu-level POS sales through HQ BOM recipes to compute theoretical raw-material consumption,
  * then reconciles against physical inventory audits (opening + received - closing) to detect
- * shrinkage (> +8% over-usage) or under-portioning (< -8% skimping).
+ * shrinkage or under-portioning beyond the tolerance of the ingredient.
  * A store is only compliant when every recipe ingredient has been counted: not counting must never pay off.
  */
 export function computeBomVariance(
@@ -71,7 +78,7 @@ export function computeBomVariance(
 
   const ingredientMeta = new Map<
     number,
-    { code: string; name: string; unit: string; unitCostVnd: number; theoretical: number }
+    { code: string; name: string; unit: string; unitCostVnd: number; alertPct: number; rebatePct: number; theoretical: number }
   >();
 
   for (const line of recipeLines) {
@@ -81,6 +88,8 @@ export function computeBomVariance(
       name: line.ingredientName,
       unit: line.unit,
       unitCostVnd: line.unitCostVnd,
+      alertPct: line.alertPct,
+      rebatePct: line.rebatePct,
       theoretical: 0,
     };
     prev.theoretical += sold * line.qtyPerUnit;
@@ -111,6 +120,8 @@ export function computeBomVariance(
       ingredientName: meta.name,
       unit: meta.unit,
       theoreticalConsumed: theoretical,
+      alertPct: meta.alertPct,
+      rebatePct: meta.rebatePct,
     };
     if (!audit || audit.closingQty === null) {
       rows.push({
@@ -138,10 +149,10 @@ export function computeBomVariance(
     if (unexpected) {
       status = 'UNEXPECTED_USAGE';
       shrinkageAlertsCount++;
-    } else if (variancePct > 8.0) {
+    } else if (variancePct > meta.alertPct) {
       status = 'SHRINKAGE_ALERT';
       shrinkageAlertsCount++;
-    } else if (variancePct < -8.0) {
+    } else if (variancePct < -meta.alertPct) {
       status = 'UNDER_PORTION_ALERT';
     }
     if (variancePct > maxShrinkagePct) {
@@ -170,6 +181,8 @@ export function computeBomVariance(
     maxShrinkagePct: Math.round(maxShrinkagePct * 10) / 10,
     shrinkageAlertsCount,
     // Sales without any recipe cannot be checked, so they earn nothing either.
-    brandCompliant: maxShrinkagePct <= 5.0 && (rows.length > 0 || posSales.length === 0) && rows.every((r) => r.status === 'NORMAL'),
+    brandCompliant:
+      (rows.length > 0 || posSales.length === 0) &&
+      rows.every((r) => r.status === 'NORMAL' && r.variancePct !== null && r.variancePct <= r.rebatePct),
   };
 }

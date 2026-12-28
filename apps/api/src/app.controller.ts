@@ -30,6 +30,8 @@ import { computeRoyaltySettlement } from './engines/royalty.engine';
 import {
   calculateSupplyOrder,
   canTransitionSupplyOrder,
+  type ReceivedLine,
+  receiveSupplyOrder,
   type SupplyOrderLineInput,
   type SupplyOrderStatus,
 } from './engines/supply.engine';
@@ -122,7 +124,7 @@ export class AppController {
 
     // An item that is not sold in that month does not make a store count its ingredients, unless there are sales.
     const recipeRes = await client.query(
-      `SELECT r.menu_item_id, r.ingredient_id, i.code AS ingredient_code, i.name AS ingredient_name, i.unit, i.unit_cost_vnd, r.qty_per_unit
+      `SELECT r.menu_item_id, r.ingredient_id, i.code AS ingredient_code, i.name AS ingredient_name, i.unit, i.unit_cost_vnd, i.alert_pct, i.rebate_pct, r.qty_per_unit
        FROM (${RECIPES_IN_MONTH_SQL}) r
        JOIN ingredients i ON i.id = r.ingredient_id
        LEFT JOIN (${PRICES_IN_MONTH_SQL}) p ON p.menu_item_id = r.menu_item_id
@@ -144,6 +146,8 @@ export class AppController {
       unit: r.unit,
       unitCostVnd: Number(r.unit_cost_vnd),
       qtyPerUnit: Number(r.qty_per_unit),
+      alertPct: Number(r.alert_pct),
+      rebatePct: Number(r.rebate_pct),
     }));
 
     const audits = auditRes.rows.map((a) => ({
@@ -388,6 +392,7 @@ export class AppController {
       if (existing.rows.length > 0) {
         throw new ConflictException(`Active royalty invoice ${existing.rows[0].invoice_code} already exists for ${period}`);
       }
+      await this.requireCheckedDeliveries(client, storeId, period);
       const analysis = await this.computeStoreAnalysis(client, storeId, period);
 
       const seqRes = await client.query(`SELECT nextval('royalty_invoice_seq') AS seq`);
@@ -463,7 +468,8 @@ export class AppController {
       const itemsByOrder = new Map<number, unknown[]>();
       if (orderIds.length > 0) {
         const itemsRes = await client.query(
-          `SELECT soi.*, i.code AS ingredient_code, i.name AS ingredient_name, i.unit
+          `SELECT soi.*, FLOOR(COALESCE(soi.qty_checked, soi.qty_received) * soi.unit_cost_vnd + 0.5)::bigint AS received_vnd,
+             i.code AS ingredient_code, i.name AS ingredient_name, i.unit
            FROM supply_order_items soi
            JOIN ingredients i ON i.id = soi.ingredient_id
            WHERE soi.supply_order_id = ANY($1::int[])
@@ -507,7 +513,7 @@ export class AppController {
     });
 
     const catalogRes = await this.db.appPool.query(
-      `SELECT id, code, name, unit, unit_cost_vnd FROM ingredients WHERE active ORDER BY id`,
+      `SELECT id, code, name, unit, unit_cost_vnd, min_order_qty FROM ingredients WHERE active ORDER BY id`,
     );
     let calculated;
     try {
@@ -519,6 +525,7 @@ export class AppController {
           name: r.name,
           unit: r.unit,
           unitCostVnd: Number(r.unit_cost_vnd),
+          minOrderQty: Number(r.min_order_qty),
         })),
       );
     } catch (err) {
@@ -598,13 +605,63 @@ export class AppController {
     return { order };
   }
 
+  /** Whoever sees the order can cancel it until the kitchen sends it. After that HQ decides, who has the goods. */
+  @Post('/v1/supply-orders/:id/cancel')
+  @HttpCode(200)
+  async cancelSupplyOrder(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() rawBody: unknown,
+    @Headers() headers: Record<string, string | undefined>,
+  ) {
+    const claims = await this.auth.require(headers);
+    const body = readBody(rawBody, ['reason', 'status']);
+    const reason = text(body, 'reason', 3, 500);
+    const order = await this.change(claims, async (client) => {
+      const lockRes = await client.query(`SELECT * FROM supply_orders WHERE id = $1 FOR UPDATE`, [id]);
+      if (lockRes.rows.length === 0) {
+        throw new NotFoundException(`Supply order ${id} not found or hidden by PostgreSQL RLS`);
+      }
+      const current = lockRes.rows[0];
+      if (!canTransitionSupplyOrder(current.status as SupplyOrderStatus, 'CANCELLED')) {
+        throw new ConflictException(`Cannot cancel supply order ${current.order_code} from status ${current.status}`);
+      }
+      // Optional: the status the sender saw. Goods that have left in the meantime are another matter.
+      if (body.status !== undefined && body.status !== current.status) {
+        throw new ConflictException(`Supply order ${current.order_code} is ${current.status} by now. Please check it again`);
+      }
+      if (current.status === 'DISPATCHED' && !isHqRole(claims.role)) {
+        throw new ConflictException(`Supply order ${current.order_code} is on its way. Only HQ can still cancel it`);
+      }
+      const res = await client.query(
+        `UPDATE supply_orders SET status = 'CANCELLED', cancelled_at = NOW(), cancelled_by = $2, cancel_reason = $3
+         WHERE id = $1 RETURNING *`,
+        [id, claims.email, reason],
+      );
+      await this.kafka.enqueue(client, 'chaincore.supply.updated', current.order_code, {
+        action: 'CANCELLED',
+        orderCode: current.order_code,
+        partnerId: Number(current.partner_id),
+        storeId: Number(current.store_id),
+        actor: claims.email,
+      });
+      return res.rows[0];
+    });
+
+    return { order };
+  }
+
+  /** Books what arrived. Without `items` that is everything; a shortage needs a note. */
   @Post('/v1/supply-orders/:id/deliver')
   @HttpCode(200)
   async deliverSupplyOrder(
     @Param('id', ParseIntPipe) id: number,
+    @Body() rawBody: unknown,
     @Headers() headers: Record<string, string | undefined>,
   ) {
     const claims = await this.auth.require(headers);
+    const body = readBody(rawBody ?? {}, ['items', 'note']);
+    const note = text(body, 'note', 0, 500);
+    const received = body.items === undefined ? null : this.readReceived(body.items);
 
     return this.change(claims, async (client) => {
       const lockRes = await client.query(
@@ -626,36 +683,31 @@ export class AppController {
       const period = currentPeriod();
       await this.requireOpenPeriod(client, storeId, period);
 
-      const itemsRes = await client.query(
-        `SELECT ingredient_id, qty_ordered FROM supply_order_items
-         WHERE supply_order_id = $1 ORDER BY ingredient_id ASC`,
-        [id],
-      );
+      const delivery = this.matchLines((await this.orderLines(client, id)).ordered, received);
+      if (delivery.lines.every((l) => l.qtyReceived === 0)) {
+        throw new BadRequestException('Nothing arrived: HQ can cancel the order');
+      }
+      if (delivery.short && note.length < 3) {
+        throw new BadRequestException('note must say why less has arrived than was ordered');
+      }
 
-      for (const item of itemsRes.rows) {
-        await client.query(
-          `INSERT INTO inventory_audits (partner_id, store_id, period_ym, ingredient_id, opening_qty, received_qty, closing_qty, audited_at)
-           VALUES ($1, $2, $3, $4, 0, $5, NULL, NOW())
-           ON CONFLICT (store_id, period_ym, ingredient_id)
-           DO UPDATE SET received_qty = inventory_audits.received_qty + EXCLUDED.received_qty,
-                         audited_at = NOW()`,
-          [
-            Number(current.partner_id),
-            storeId,
-            period,
-            Number(item.ingredient_id),
-            Number(item.qty_ordered),
-          ],
-        );
+      for (const line of delivery.lines) {
+        await client.query(`UPDATE supply_order_items SET qty_received = $3 WHERE supply_order_id = $1 AND ingredient_id = $2`, [
+          id,
+          line.ingredientId,
+          line.qtyReceived,
+        ]);
+        await this.addToStock(client, current, period, line.ingredientId, line.qtyReceived);
       }
 
       const updRes = await client.query(
-        `UPDATE supply_orders SET status = 'DELIVERED', delivered_at = NOW(), period_ym = $2
+        `UPDATE supply_orders SET status = 'DELIVERED', delivered_at = NOW(), period_ym = $2, received_by = $3, delivery_note = $4,
+           checked_by = CASE WHEN $5 THEN $3 END, checked_at = CASE WHEN $5 THEN NOW() END
          WHERE id = $1 RETURNING *`,
-        [id, period],
+        [id, period, claims.email, note || null, isHqRole(claims.role)],
       );
       const order = updRes.rows[0];
-      const creditedLines = itemsRes.rows.length;
+      const creditedLines = delivery.lines.filter((l) => l.qtyReceived > 0).length;
       await this.kafka.enqueue(client, 'chaincore.supply.delivered', order.order_code, {
         orderCode: order.order_code,
         partnerId: Number(order.partner_id),
@@ -663,10 +715,136 @@ export class AppController {
         periodYm: period,
         totalCostVnd: Number(order.total_cost_vnd),
         creditedLines,
+        short: delivery.short,
         actor: claims.email,
       });
       return { order, creditedLines };
     });
+  }
+
+  /**
+   * HQ says what a delivery really was. The stock follows, and the statement of the store stays next to it.
+   * Less received looks like less used, which can earn a rebate, so a shortage waits for this before the month is settled.
+   */
+  @Post('/v1/supply-orders/:id/check')
+  @HttpCode(200)
+  async checkDelivery(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() rawBody: unknown,
+    @Headers() headers: Record<string, string | undefined>,
+  ) {
+    const claims = await this.auth.require(headers);
+    if (!isHqRole(claims.role)) throw new ForbiddenException('Only Franchisor HQ can check a delivery');
+    const body = readBody(rawBody, ['items', 'note', 'checkedAt']);
+    const note = text(body, 'note', 0, 500);
+    if (body.checkedAt === undefined) throw new BadRequestException('checkedAt must be the time of the last check, or null');
+    const checked = this.readReceived(body.items);
+
+    const order = await this.change(claims, async (client) => {
+      const lockRes = await client.query(`SELECT * FROM supply_orders WHERE id = $1 FOR UPDATE`, [id]);
+      if (lockRes.rows.length === 0) throw new NotFoundException(`Supply order ${id} not found`);
+      const current = lockRes.rows[0];
+      if (current.status !== 'DELIVERED') {
+        throw new ConflictException(`Supply order ${current.order_code} is ${current.status}, not DELIVERED`);
+      }
+      // The form may be older than the check of a colleague, and would take it back.
+      if ((current.checked_at?.toISOString() ?? null) !== body.checkedAt) {
+        throw new ConflictException(`Supply order ${current.order_code} has been checked in the meantime. Please look at it again`);
+      }
+      await this.requireOpenPeriod(client, Number(current.store_id), current.period_ym);
+
+      const { ordered, counted } = await this.orderLines(client, id);
+      const changes = this.matchLines(ordered, checked).lines.map((line) => {
+        const before = counted.get(line.ingredientId)!;
+        return { ingredientId: line.ingredientId, before, after: line.qtyReceived };
+      });
+      if (changes.some((l) => l.before !== l.after) && note.length < 3) {
+        throw new BadRequestException('note must say why the quantity is corrected');
+      }
+      for (const { ingredientId, before, after } of changes) {
+        await client.query(`UPDATE supply_order_items SET qty_checked = $3 WHERE supply_order_id = $1 AND ingredient_id = $2`, [
+          id,
+          ingredientId,
+          after,
+        ]);
+        await this.addToStock(client, current, current.period_ym, ingredientId, after - before);
+      }
+      const res = await client.query(
+        `UPDATE supply_orders SET checked_by = $2, checked_at = NOW(), check_note = COALESCE($3, check_note) WHERE id = $1 RETURNING *`,
+        [id, claims.email, note || null],
+      );
+      await this.kafka.enqueue(client, 'chaincore.supply.updated', current.order_code, {
+        action: 'CHECKED',
+        orderCode: current.order_code,
+        partnerId: Number(current.partner_id),
+        storeId: Number(current.store_id),
+        changes,
+        actor: claims.email,
+      });
+      return res.rows[0];
+    });
+
+    return { order };
+  }
+
+  private readReceived(raw: unknown): ReceivedLine[] {
+    if (!Array.isArray(raw) || raw.length > 100) throw new BadRequestException('items must be a list of at most 100 lines');
+    return raw.map((item) => {
+      const line = readBody(item, ['ingredientId', 'qtyReceived']);
+      return { ingredientId: positiveInt(line, 'ingredientId'), qtyReceived: quantity(line, 'qtyReceived') };
+    });
+  }
+
+  private matchLines(ordered: SupplyOrderLineInput[], received: ReceivedLine[] | null) {
+    try {
+      return receiveSupplyOrder(ordered, received);
+    } catch (err) {
+      throw new BadRequestException(err instanceof Error ? err.message : 'Invalid delivery');
+    }
+  }
+
+  /** The lines of an order, and what is in the stock for each of them so far. */
+  private async orderLines(client: PoolClient, orderId: number) {
+    const res = await client.query(
+      `SELECT ingredient_id, qty_ordered, COALESCE(qty_checked, qty_received, 0) AS counted FROM supply_order_items
+       WHERE supply_order_id = $1 ORDER BY ingredient_id ASC`,
+      [orderId],
+    );
+    return {
+      ordered: res.rows.map((i) => ({ ingredientId: Number(i.ingredient_id), qtyOrdered: Number(i.qty_ordered) })),
+      counted: new Map<number, number>(res.rows.map((i) => [Number(i.ingredient_id), Number(i.counted)])),
+    };
+  }
+
+  /** The caller has made sure that the month is open. */
+  private async addToStock(client: PoolClient, order: any, period: string, ingredientId: number, qty: number): Promise<void> {
+    if (qty === 0) return;
+    const res = await client.query(
+      `INSERT INTO inventory_audits (partner_id, store_id, period_ym, ingredient_id, opening_qty, received_qty, closing_qty, audited_at)
+       VALUES ($1, $2, $3, $4, 0, $5, NULL, NOW())
+       ON CONFLICT (store_id, period_ym, ingredient_id)
+       DO UPDATE SET received_qty = inventory_audits.received_qty + EXCLUDED.received_qty, audited_at = NOW()
+       RETURNING received_qty`,
+      [Number(order.partner_id), Number(order.store_id), period, ingredientId, qty],
+    );
+    // In the first release a count could overwrite what had arrived.
+    if (Number(res.rows[0].received_qty) < 0) {
+      throw new ConflictException(`The stock of ingredient ${ingredientId} in ${period} does not contain this delivery`);
+    }
+  }
+
+  private async requireCheckedDeliveries(client: PoolClient, storeId: number, period: string): Promise<void> {
+    const res = await client.query(
+      `SELECT order_code FROM supply_orders o
+       WHERE store_id = $1 AND period_ym = $2 AND status = 'DELIVERED' AND checked_at IS NULL
+         AND EXISTS (SELECT 1 FROM supply_order_items i WHERE i.supply_order_id = o.id AND i.qty_received < i.qty_ordered)
+       ORDER BY id`,
+      [storeId, period],
+    );
+    if (res.rows.length > 0) {
+      const codes = res.rows.map((r) => r.order_code).join(', ');
+      throw new ConflictException(`HQ has to check what is missing from ${codes} before ${period} can be settled`);
+    }
   }
 
   @Get('/v1/events')

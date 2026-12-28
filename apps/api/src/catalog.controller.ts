@@ -19,10 +19,27 @@ import { AdminService } from './admin.service';
 import { AuthService } from './auth.service';
 import { INGREDIENTS_IN_USE_SQL, PRICES_IN_MONTH_SQL, RECIPES_IN_MONTH_SQL } from './db/recipes';
 import { RlsDbService } from './db/rls.service';
-import { code, given, periodFromNow, positiveInt, quantity, readBody, text, wholeAmount } from './engines/input.engine';
+import { type Body as Fields, code, given, percent, periodFromNow, positiveInt, quantity, readBody, text, wholeAmount } from './engines/input.engine';
 import { currentPeriod } from './engines/period.engine';
 
 type RequestHeaders = Record<string, string | undefined>;
+
+const LIMITS = ['minOrderQty', 'alertPct', 'rebatePct'];
+
+/** Orders are rounded to two decimals, so the smallest one must not have more. */
+function readMinOrder(body: Fields): number {
+  const value = quantity(body, 'minOrderQty');
+  if (Math.round(value * 100) / 100 !== value) throw new BadRequestException('minOrderQty must have at most two decimals');
+  return value;
+}
+
+/** Both limits together, because one is only right next to the other. */
+function readTolerance(body: Fields): [number, number] | null {
+  if (body.alertPct === undefined && body.rebatePct === undefined) return null;
+  const limits: [number, number] = [percent(body, 'alertPct'), percent(body, 'rebatePct')];
+  if (limits[1] > limits[0]) throw new BadRequestException('rebatePct must not be more than alertPct');
+  return limits;
+}
 
 /** Ingredients, menu items and recipes: read by everybody, written by HQ, here and in the policies of the database. */
 @Controller()
@@ -68,16 +85,19 @@ export class CatalogController {
   @Post('/v1/admin/ingredients')
   async createIngredient(@Body() rawBody: unknown, @Headers() headers: RequestHeaders) {
     const claims = await this.admin.requireHq(headers);
-    const body = readBody(rawBody, ['code', 'name', 'unit', 'unitCostVnd']);
+    const body = readBody(rawBody, ['code', 'name', 'unit', 'unitCostVnd', ...LIMITS]);
     const values = [
       code(body, 'code'),
       text(body, 'name', 2, 120),
       text(body, 'unit', 1, 20),
       wholeAmount(body, 'unitCostVnd'),
+      given(body, 'minOrderQty', () => readMinOrder(body)) ?? 100,
+      ...(readTolerance(body) ?? [8, 5]),
     ];
     return this.admin.change(claims, `added ingredient ${values[0]}`, async (c) => {
       const res = await c.query(
-        `INSERT INTO ingredients (code, name, unit, unit_cost_vnd) VALUES ($1, $2, $3, $4) RETURNING *`,
+        `INSERT INTO ingredients (code, name, unit, unit_cost_vnd, min_order_qty, alert_pct, rebate_pct)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
         values,
       );
       return { ingredient: res.rows[0] };
@@ -92,18 +112,21 @@ export class CatalogController {
     @Headers() headers: RequestHeaders,
   ) {
     const claims = await this.admin.requireHq(headers);
-    const body = readBody(rawBody, ['name', 'unitCostVnd', 'active']);
+    const body = readBody(rawBody, ['name', 'unitCostVnd', 'active', ...LIMITS]);
     const name = given(body, 'name', () => text(body, 'name', 2, 120));
     const cost = given(body, 'unitCostVnd', () => wholeAmount(body, 'unitCostVnd'));
+    const minOrderQty = given(body, 'minOrderQty', () => readMinOrder(body));
+    const [alertPct, rebatePct] = readTolerance(body) ?? [null, null];
     const { active } = body;
     if (active !== undefined && typeof active !== 'boolean') throw new BadRequestException('active must be true or false');
     return this.admin.change(claims, `changed ingredient ${id}: ${JSON.stringify(body)}`, async (c) => {
       if (active === false) await this.requireUnused(c, id);
       const res = await c.query(
         `UPDATE ingredients SET name = COALESCE($2, name), unit_cost_vnd = COALESCE($3, unit_cost_vnd),
-           active = COALESCE($4, active)
+           active = COALESCE($4, active), min_order_qty = COALESCE($5, min_order_qty),
+           alert_pct = COALESCE($6, alert_pct), rebate_pct = COALESCE($7, rebate_pct)
          WHERE id = $1 RETURNING *`,
-        [id, name, cost, active ?? null],
+        [id, name, cost, active ?? null, minOrderQty, alertPct, rebatePct],
       );
       if (res.rows.length === 0) throw new NotFoundException(`Ingredient ${id} not found`);
       return { ingredient: res.rows[0] };

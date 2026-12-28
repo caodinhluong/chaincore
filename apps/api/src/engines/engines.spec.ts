@@ -23,6 +23,7 @@ import {
   given,
   money,
   newPassword,
+  percent,
   periodFromNow,
   periodUpToNow,
   positiveInt,
@@ -35,10 +36,11 @@ import {
 import { LoginThrottle } from './login-throttle.engine';
 import { currentPeriod, isPeriod, previousPeriod } from './period.engine';
 import { computeRoyaltySettlement } from './royalty.engine';
-import { calculateSupplyOrder, canTransitionSupplyOrder } from './supply.engine';
+import { calculateSupplyOrder, canTransitionSupplyOrder, receiveSupplyOrder } from './supply.engine';
 
 describe('ChainCore v2.0 Pure Domain Engines', () => {
   describe('BOM Recipe Explosion & Shrinkage Detection Engine', () => {
+    const limits = { alertPct: 8, rebatePct: 5 };
     const recipes = [
       {
         menuItemId: 1,
@@ -48,6 +50,7 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
         unit: 'g',
         unitCostVnd: 120,
         qtyPerUnit: 60,
+        ...limits,
       },
       {
         menuItemId: 1,
@@ -57,6 +60,7 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
         unit: 'g',
         unitCostVnd: 450,
         qtyPerUnit: 20,
+        ...limits,
       },
       {
         menuItemId: 2,
@@ -66,6 +70,7 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
         unit: 'g',
         unitCostVnd: 450,
         qtyPerUnit: 25,
+        ...limits,
       },
     ];
 
@@ -127,6 +132,24 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
       }
       expect(computeBomVariance([], recipes, []).brandCompliant).toBe(false);
       expect(computeBomVariance([{ menuItemId: 1, qtySold: 1 }], [], []).brandCompliant).toBe(false);
+    });
+
+    it('measures each ingredient by its own tolerance, limits included', () => {
+      const sales = [{ menuItemId: 1, qtySold: 50 }];
+      // Pearls +12 %, tea +4 %
+      const audits = [count(10, 3360), count(11, 1040)];
+      const run = (alertPct: number, rebatePct: number) =>
+        computeBomVariance(
+          sales,
+          recipes.map((r) => (r.ingredientId === 10 ? { ...r, alertPct, rebatePct } : r)),
+          audits,
+        );
+      expect(run(8, 5)).toMatchObject({ shrinkageAlertsCount: 1, brandCompliant: false });
+      expect(run(12, 5)).toMatchObject({ shrinkageAlertsCount: 0, brandCompliant: false });
+      expect(run(12, 12)).toMatchObject({ shrinkageAlertsCount: 0, brandCompliant: true, maxShrinkagePct: 12 });
+      expect(run(11.9, 11.9).shrinkageAlertsCount).toBe(1);
+      const less = (alertPct: number) => computeBomVariance(sales, [{ ...recipes[0], alertPct, rebatePct: 0 }], [count(10, 2640)]).rows[0].status;
+      expect([less(12), less(11)]).toEqual(['NORMAL', 'UNDER_PORTION_ALERT']);
     });
 
     it('raises an alert for stock that disappears without any sale', () => {
@@ -279,6 +302,8 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
       }
       expect(money({ v: 5_000_000_000 }, 'v', 1)).toBe(5_000_000_000);
       for (const v of [0, 0.5, -1, 2e15, '5', null]) expect(() => money({ v }, 'v', 1)).toThrow(/v must/);
+      expect(percent({ v: 5.2 }, 'v')).toBe(5.2);
+      for (const v of [5.25, 50.1, -1]) expect(() => percent({ v }, 'v')).toThrow(/v must/);
       expect(days({ v: 0 }, 'v')).toBe(0);
       expect(() => days({ v: 366 }, 'v')).toThrow(/v must/);
     });
@@ -328,8 +353,8 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
 
   describe('Central Kitchen Supply Order Engine', () => {
     const catalog = [
-      { id: 1, code: 'ING-TEA', name: 'Roasted Oolong Tea Leaves', unit: 'g', unitCostVnd: 450 },
-      { id: 3, code: 'ING-PEARL', name: 'Brown Sugar Boba Pearls', unit: 'g', unitCostVnd: 120 },
+      { id: 1, code: 'ING-TEA', name: 'Roasted Oolong Tea Leaves', unit: 'g', unitCostVnd: 450, minOrderQty: 100 },
+      { id: 3, code: 'ING-PEARL', name: 'Brown Sugar Boba Pearls', unit: 'g', unitCostVnd: 120, minOrderQty: 100 },
     ];
 
     it('merges duplicate ingredient lines, enforces MOQ >= 100, and calculates exact cost', () => {
@@ -357,6 +382,30 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
       expect(() => calculateSupplyOrder([{ ingredientId: 1, qtyOrdered: -10 }], catalog)).toThrow(/Invalid quantity/);
       expect(() => calculateSupplyOrder([{ ingredientId: 99, qtyOrdered: 500 }], catalog)).toThrow(/Unknown ingredientId/);
       expect(() => calculateSupplyOrder([{ ingredientId: 1, qtyOrdered: 50 }], catalog)).toThrow(/minimum Central Kitchen batch/);
+
+      const small = { ...catalog[0], minOrderQty: 0.8 };
+      const parts = [0.7, 0.1].map((qtyOrdered) => ({ ingredientId: 1, qtyOrdered }));
+      expect(calculateSupplyOrder(parts, [small]).totalUnits).toBe(0.8);
+      expect(() => calculateSupplyOrder([{ ingredientId: 1, qtyOrdered: 0.004 }], [{ ...small, minOrderQty: 0 }])).toThrow(/Invalid quantity/);
+
+      // Every line is named once, with no more than was ordered.
+      const ordered = [{ ingredientId: 1, qtyOrdered: 500 }, { ingredientId: 3, qtyOrdered: 200 }];
+      const receive = (...lines: Array<[number, number]>) =>
+        receiveSupplyOrder(ordered, lines.map(([ingredientId, qtyReceived]) => ({ ingredientId, qtyReceived })));
+      expect(receiveSupplyOrder(ordered, null).lines.map((l) => l.qtyReceived)).toEqual([500, 200]);
+      expect(receive([3, 200], [1, 499.996])).toMatchObject({ short: false });
+      expect(receive([3, 0], [1, 500])).toMatchObject({ short: true });
+      expect(() => receive([1, 500])).toThrow(/every ingredient/);
+      expect(() => receive([1, 500], [2, 200])).toThrow(/every ingredient/);
+      expect(() => receive([1, 501], [3, 200])).toThrow(/Only 500/);
+
+      // An old line with more decimals can still arrive completely.
+      for (const qty of [500.004, 500.005]) {
+        expect(receiveSupplyOrder([{ ingredientId: 1, qtyOrdered: qty }], [{ ingredientId: 1, qtyReceived: qty }])).toEqual({
+          lines: [{ ingredientId: 1, qtyReceived: qty }],
+          short: false,
+        });
+      }
 
       expect(canTransitionSupplyOrder('PENDING', 'DISPATCHED')).toBe(true);
       expect(canTransitionSupplyOrder('PENDING', 'DELIVERED')).toBe(false);
@@ -412,10 +461,12 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
           variancePct: 14.5,
           varianceCostVnd: 1252800,
           status: 'SHRINKAGE_ALERT',
+          alertPct: 8,
+          rebatePct: 5,
         },
       ]);
       expect(bomCsv).toContain('STR-SGN-01,2026-12,ING-PEARL');
-      expect(bomCsv).toContain('SHRINKAGE_ALERT');
+      expect(bomCsv).toContain('SHRINKAGE_ALERT,8,5');
     });
   });
 });

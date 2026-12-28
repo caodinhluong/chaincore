@@ -22,7 +22,7 @@ export interface RoyaltySettlementResult {
  * Calculates contractual franchise royalty settlement:
  * - Caps deductible promo discounts at 10% of gross sales (prevents royalty erosion via unauthorized discounting)
  * - Enforces contractual minimum royalty floor
- * - Grants 1.5% supply-chain rebate when BOM shrinkage stays brand-compliant (<= 5%)
+ * - Grants 1.5% supply-chain rebate when BOM shrinkage stays brand-compliant (see bom.engine.ts)
  */
 export function computeRoyaltySettlement(input: RoyaltyCalculationInput): RoyaltySettlementResult {
   const gross = Math.max(0, Math.round(input.grossSalesVnd));

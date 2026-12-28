@@ -213,6 +213,12 @@ describe('Migrations and the rights of the API role', () => {
        VALUES ('ROY-PAID', 1, 2, '2026-10', 'x', 0, 0, 0, 7000000, 0, 0, 7000000, true, 0, 'PAID', '2026-11-05T03:00:00Z'),
          ('ROY-ZERO', 1, 2, '2026-09', 'x', 0, 0, 0, 0, 0, 0, 0, true, 0, 'ISSUED', NULL)`,
     );
+    // Besides the demo order, which is on its way, one that has arrived.
+    await admin.query(
+      `WITH o AS (INSERT INTO supply_orders (order_code, partner_id, store_id, period_ym, status, total_cost_vnd, created_by)
+         VALUES ('SUP-DONE', 1, 1, 'abc', 'DELIVERED', 1, 'x') RETURNING id)
+       INSERT INTO supply_order_items (supply_order_id, ingredient_id, qty_ordered, unit_cost_vnd, subtotal_vnd) SELECT id, 1, 100, 1, 100 FROM o`,
+    );
     await admin.query(`UPDATE supply_orders SET period_ym = 'abc'`);
     // Accounts were written by hand: one of a store under the wrong partner, one of a partner without any.
     await admin.query(`UPDATE users SET partner_id = 1 WHERE email = 'han01@chaincore.dev'`);
@@ -224,7 +230,7 @@ describe('Migrations and the rights of the API role', () => {
     expect(warnings.join('\n')).toContain(`please review ids ${sale.rows[0].id}`);
     expect((await admin.query('SELECT COUNT(*)::int AS n FROM pos_sales')).rows[0].n).toBe(before);
     expect((await admin.query(`SELECT partner_id FROM pos_sales WHERE id = $1`, [sale.rows[0].id])).rows[0].partner_id).toBe(2);
-    expect((await admin.query(`SELECT period_ym FROM supply_orders`)).rows[0].period_ym).toBe(OPEN);
+    expect((await admin.query(`SELECT period_ym FROM supply_orders WHERE status = 'DISPATCHED'`)).rows[0].period_ym).toBe(OPEN);
     const uncounted = await admin.query(`SELECT COUNT(*)::int AS n FROM inventory_audits WHERE closing_qty IS NULL`);
     expect(uncounted.rows[0].n).toBe(1);
     expect(warnings.join('\n')).toContain('not sold until HQ gives them a price: MNU-FREE');
@@ -253,6 +259,12 @@ describe('Migrations and the rights of the API role', () => {
       ['ROY-PAID', 'PAID', 'ISSUED', null],
       ['ROY-PAID', 'PAID', 'PAYMENT', '7000000'],
       ['ROY-ZERO', 'PAID', 'ISSUED', null],
+    ]);
+
+    const received = await admin.query(`SELECT qty_ordered, qty_received FROM supply_order_items ORDER BY id`);
+    expect(received.rows).toEqual([
+      { qty_ordered: 5000, qty_received: null },
+      { qty_ordered: 100, qty_received: 100 },
     ]);
 
     // Every recipe and price goes on as it was, for all months.
