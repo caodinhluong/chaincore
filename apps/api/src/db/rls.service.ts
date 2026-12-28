@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
-import { Pool, PoolClient } from 'pg';
+import { Pool, types, PoolClient } from 'pg';
 import type { TenantRole } from '../engines/auth.engine';
 import { migrationFiles } from './migrate';
 
@@ -14,8 +14,8 @@ export interface TenantContext {
 /** The API's own work, such as passing on events, sees all tenants. */
 export const SYSTEM: TenantContext = { role: 'HQ', partnerId: null, storeId: null };
 
-/** An invoice made before its month was over. Earlier releases allowed that; it locks a month that is still going on. */
-export const SETTLED_EARLY_SQL = `to_char(settled_at AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM') <= period_ym`;
+// A DATE has no time zone. As a JavaScript Date it could become the day before.
+types.setTypeParser(types.builtins.DATE, (value) => value);
 
 @Injectable()
 export class RlsDbService implements OnModuleInit, OnApplicationShutdown {

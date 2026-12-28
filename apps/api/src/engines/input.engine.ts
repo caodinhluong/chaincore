@@ -1,10 +1,13 @@
 import { BadRequestException } from '@nestjs/common';
-import { currentPeriod, isPeriod } from './period.engine';
+import { currentPeriod, isPeriod, today } from './period.engine';
 
 /** PostgreSQL INT, the type of every id and unit count. */
 const MAX_INT = 2_147_483_647;
 /** Far above any real stock, far below where a sum of quantities loses precision. */
 const MAX_QUANTITY = 1_000_000_000;
+
+/** Far above any invoice, and still exact as a JavaScript number. */
+const MAX_MONEY = 1_000_000_000_000_000;
 
 export type Body = Record<string, unknown>;
 
@@ -71,6 +74,34 @@ export function rate(body: Body, field: string): number {
 export function wholeAmount(body: Body, field: string): number {
   const value = quantity(body, field);
   if (!Number.isInteger(value)) throw new BadRequestException(`${field} must be a whole number`);
+  return value;
+}
+
+/** An amount of money. An invoice can be more than a PostgreSQL INT. */
+export function money(body: Body, field: string, min: number): number {
+  const value = body[field];
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > MAX_MONEY) {
+    throw new BadRequestException(`${field} must be a whole number from ${min} to ${MAX_MONEY}`);
+  }
+  return value;
+}
+
+export function days(body: Body, field: string): number {
+  const value = body[field];
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 365) {
+    throw new BadRequestException(`${field} must be a whole number of days from 0 to 365`);
+  }
+  return value;
+}
+
+/** A day YYYY-MM-DD that exists and is not in the future. */
+export function dateUpToToday(body: Body, field: string, now: Date = new Date()): string {
+  const value = body[field];
+  const parsed = typeof value === 'string' && /^20\d{2}-\d{2}-\d{2}$/.test(value) ? new Date(`${value}T00:00:00Z`) : null;
+  if (!parsed || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) {
+    throw new BadRequestException(`${field} must be a date like 2026-12-31`);
+  }
+  if (value > today(now)) throw new BadRequestException(`${field} must not be in the future`);
   return value;
 }
 

@@ -9,7 +9,7 @@
     "start": "node dist/main.js",
     "test": "vitest run src/engines/engines.spec.ts",
     "test:cov": "vitest run src/engines/engines.spec.ts --coverage",
-    "test:integration": "vitest run tests/integration.spec.ts tests/rules.spec.ts tests/migrate.spec.ts tests/outbox.spec.ts tests/accounts.spec.ts tests/catalog.spec.ts",
+    "test:integration": "vitest run tests/integration.spec.ts tests/rules.spec.ts tests/migrate.spec.ts tests/outbox.spec.ts tests/accounts.spec.ts tests/catalog.spec.ts tests/payments.spec.ts",
     "test:stress": "vitest run tests/stress.spec.ts"
   },
   "dependencies": {

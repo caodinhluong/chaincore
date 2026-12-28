@@ -1,3 +1,4 @@
+import { today } from '../src/engines/period.engine';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Api, ENDED, login, OPEN, startApp, waitFor } from './support';
 
@@ -24,10 +25,10 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
     await ctx?.stop();
   }, 30_000);
 
-  it('1. verifies PostgreSQL 16 FORCE RLS policies (10 tables), NOSUPERUSER app role, Redpanda connection & JWT auth', async () => {
+  it('1. verifies PostgreSQL 16 FORCE RLS policies (11 tables), NOSUPERUSER app role, Redpanda connection & JWT auth', async () => {
     const health = await api('/health');
     expect(health.status).toBe(200);
-    expect(health.data.rlsProtectedTables).toBe(10);
+    expect(health.data.rlsProtectedTables).toBe(11);
     expect(health.data.appRole).toBe('chaincore_app');
     expect(health.data.appRoleIsSuperuser).toBe(false);
     expect(health.data.appRoleBypassRls).toBe(false);
@@ -153,10 +154,17 @@ describe('Layer 3: ChainCore v2.0 Real PostgreSQL 16 FORCE RLS + Redpanda/Kafka 
     expect(disputed.status).toBe(200);
     expect(disputed.data.invoice.status).toBe('DISPUTED');
 
-    const selfPaid = await api(`/v1/royalties/${invId}/pay`, { method: 'POST', token: partner1Token });
+    const payment = {
+      amountVnd: Number(settled.data.invoice.total_due_vnd),
+      lastEntryId: (await api('/v1/royalties', { token: hqToken })).data.invoices.find((i: any) => i.id === invId).last_entry_id,
+      method: 'BANK',
+      reference: 'FT26123',
+      paidOn: today(),
+    };
+    const selfPaid = await api(`/v1/royalties/${invId}/payments`, { method: 'POST', token: partner1Token, body: payment });
     expect(selfPaid.status).toBe(403);
-    const paid = await api(`/v1/royalties/${invId}/pay`, { method: 'POST', token: hqToken });
-    expect(paid.status).toBe(200);
+    const paid = await api(`/v1/royalties/${invId}/payments`, { method: 'POST', token: hqToken, body: payment });
+    expect(paid.status).toBe(201);
     expect(paid.data.invoice.status).toBe('PAID');
     expect(paid.data.invoice.dispute_reason).toBe('Confirming promo voucher deduction');
 

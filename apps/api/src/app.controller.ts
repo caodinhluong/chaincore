@@ -20,12 +20,12 @@ import type { Response } from 'express';
 import type { PoolClient } from 'pg';
 import { AuthService, toTenant } from './auth.service';
 import { PRICES_IN_MONTH_SQL, RECIPES_IN_MONTH_SQL } from './db/recipes';
-import { RlsDbService, SETTLED_EARLY_SQL, SYSTEM } from './db/rls.service';
+import { RlsDbService, SYSTEM } from './db/rls.service';
 import { type AuthClaims, canSettleRoyalty, isHqRole } from './engines/auth.engine';
 import { type BomExplosionSummary, type BomRecipeLine, computeBomVariance, type PhysicalAuditRecord } from './engines/bom.engine';
-import { exportBomVarianceCsv, exportRoyaltiesCsv } from './engines/csv.engine';
+import { exportBomVarianceCsv } from './engines/csv.engine';
 import { periodUpToNow, positiveInt, quantity, readBody, text } from './engines/input.engine';
-import { currentPeriod } from './engines/period.engine';
+import { currentPeriod, today } from './engines/period.engine';
 import { computeRoyaltySettlement } from './engines/royalty.engine';
 import {
   calculateSupplyOrder,
@@ -36,7 +36,6 @@ import {
 import { SseEventService } from './events/sse.service';
 import { KafkaStreamService } from './kafka/kafka.service';
 
-/** One advisory lock per store: whoever settles a month holds it alone, whoever books into a month shares it. */
 /** What the numbers of a store say about a month. */
 interface Analysis {
   rates: { royalty_rate: number; marketing_rate: number; min_royalty_floor_vnd: string };
@@ -45,6 +44,7 @@ interface Analysis {
   royaltyPreview: ReturnType<typeof computeRoyaltySettlement>;
 }
 
+/** One advisory lock per store: whoever settles a month holds it alone, whoever books into a month shares it. */
 const storeLockKey = (storeId: number) => 77000 + storeId;
 
 @Controller()
@@ -95,7 +95,7 @@ export class AppController {
     period: string,
   ): Promise<{ store: any; period: string; storedAtSettlement: boolean } & Analysis> {
     const storeRes = await client.query(
-      `SELECT s.*, p.name AS partner_name, p.royalty_rate, p.marketing_rate, p.min_royalty_floor_vnd
+      `SELECT s.*, p.name AS partner_name, p.royalty_rate, p.marketing_rate, p.min_royalty_floor_vnd, p.payment_term_days
        FROM stores s JOIN partners p ON p.id = s.partner_id WHERE s.id = $1`,
       [storeId],
     );
@@ -379,17 +379,16 @@ export class AppController {
       // Serialize concurrent settle requests for the same store atomically
       await client.query(`SELECT pg_advisory_xact_lock($1)`, [storeLockKey(storeId)]);
 
-      const analysis = await this.computeStoreAnalysis(client, storeId, period);
+      // Before the analysis, which is the stored one as long as there is an invoice: a void may commit in between.
       const existing = await client.query(
         `SELECT id, invoice_code FROM royalty_invoices
          WHERE store_id = $1 AND period_ym = $2 AND status <> 'VOIDED'`,
         [storeId, period],
       );
       if (existing.rows.length > 0) {
-        throw new ConflictException(
-          `Active royalty invoice ${existing.rows[0].invoice_code} already exists for store ${analysis.store.code} (${period})`,
-        );
+        throw new ConflictException(`Active royalty invoice ${existing.rows[0].invoice_code} already exists for ${period}`);
       }
+      const analysis = await this.computeStoreAnalysis(client, storeId, period);
 
       const seqRes = await client.query(`SELECT nextval('royalty_invoice_seq') AS seq`);
       const code = `ROY-${analysis.store.code}-${period}-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
@@ -397,12 +396,12 @@ export class AppController {
 
       const res = await client.query(
         `INSERT INTO royalty_invoices (
-          invoice_code, partner_id, store_id, period_ym, status, settled_by,
+          invoice_code, partner_id, store_id, period_ym, settled_by,
           gross_sales_vnd, approved_promo_vnd, net_sales_vnd,
           royalty_fee_vnd, marketing_fund_vnd, compliance_rebate_vnd, total_due_vnd,
-          brand_compliant, max_shrinkage_pct
+          brand_compliant, max_shrinkage_pct, status, paid_at, due_on
         )
-        VALUES ($1,$2,$3,$4,'ISSUED',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::date + $18::int)
         RETURNING *`,
         [
           code,
@@ -419,6 +418,11 @@ export class AppController {
           r.totalDueVnd,
           analysis.explosion.brandCompliant,
           analysis.explosion.maxShrinkagePct,
+          // Without any sales and minimum there is nothing to pay.
+          r.totalDueVnd > 0 ? 'ISSUED' : 'PAID',
+          r.totalDueVnd > 0 ? null : new Date(),
+          today(),
+          analysis.store.payment_term_days,
         ],
       );
       const { rates, audits, explosion, royaltyPreview } = analysis;
@@ -434,168 +438,6 @@ export class AppController {
         storeCode: analysis.store.code,
         totalDueVnd: r.totalDueVnd,
         brandCompliant: analysis.explosion.brandCompliant,
-        actor: claims.email,
-      });
-      return res.rows[0];
-    });
-
-    return { invoice };
-  }
-
-  @Get('/v1/royalties')
-  async listRoyalties(@Headers() headers: Record<string, string | undefined>) {
-    const claims = await this.auth.require(headers);
-    const tenant = toTenant(claims);
-    return this.db.withTenant(tenant, async (client) => {
-      // Zero WHERE clauses — PostgreSQL FORCE RLS filters strictly by tenant hierarchy!
-      const res = await client.query(`
-        SELECT ri.*, ${SETTLED_EARLY_SQL} AS settled_early, s.code AS store_code, s.name AS store_name
-        FROM royalty_invoices ri
-        JOIN stores s ON s.id = ri.store_id
-        ORDER BY ri.settled_at DESC, ri.id DESC
-      `);
-      return { tenantContext: tenant, invoices: res.rows };
-    });
-  }
-
-  @Get('/v1/royalties/export.csv')
-  async exportRoyalties(
-    @Headers() headers: Record<string, string | undefined>,
-    @Res() res: Response,
-  ) {
-    const claims = await this.auth.require(headers);
-    const { invoices } = await this.db.withTenant(toTenant(claims), async (client) => {
-      const r = await client.query(`
-        SELECT ri.*, s.code AS store_code, s.name AS store_name
-        FROM royalty_invoices ri
-        JOIN stores s ON s.id = ri.store_id
-        ORDER BY ri.settled_at DESC, ri.id DESC
-      `);
-      return { invoices: r.rows };
-    });
-    const csv = exportRoyaltiesCsv(invoices);
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="chaincore-royalty-invoices.csv"');
-    res.send(csv);
-  }
-
-  @Post('/v1/royalties/:id/pay')
-  @HttpCode(200)
-  async payRoyaltyInvoice(
-    @Param('id', ParseIntPipe) id: number,
-    @Headers() headers: Record<string, string | undefined>,
-  ) {
-    const claims = await this.auth.require(headers);
-    // The one who is owed the money confirms that it has arrived.
-    if (!isHqRole(claims.role)) {
-      throw new ForbiddenException('Only Franchisor HQ can confirm that a royalty invoice has been paid');
-    }
-
-    const invoice = await this.change(claims, async (client) => {
-      const lockRes = await client.query(
-        `SELECT * FROM royalty_invoices WHERE id = $1 FOR UPDATE`,
-        [id],
-      );
-      if (lockRes.rows.length === 0) {
-        throw new NotFoundException(`Royalty invoice ${id} not found or hidden by PostgreSQL RLS`);
-      }
-      const inv = lockRes.rows[0];
-      if (inv.status !== 'ISSUED' && inv.status !== 'DISPUTED') {
-        throw new ConflictException(`Invoice ${inv.invoice_code} is already ${inv.status}`);
-      }
-      const res = await client.query(
-        `UPDATE royalty_invoices SET status = 'PAID', paid_at = NOW()
-         WHERE id = $1 RETURNING *`,
-        [id],
-      );
-      await this.kafka.enqueue(client, 'chaincore.royalty.settled', inv.invoice_code, {
-        action: 'PAID',
-        invoiceCode: inv.invoice_code,
-        partnerId: Number(inv.partner_id),
-        storeId: Number(inv.store_id),
-        totalDueVnd: Number(inv.total_due_vnd),
-        actor: claims.email,
-      });
-      return res.rows[0];
-    });
-
-    return { invoice };
-  }
-
-  @Post('/v1/royalties/:id/dispute')
-  @HttpCode(200)
-  async disputeRoyaltyInvoice(
-    @Param('id', ParseIntPipe) id: number,
-    @Body() rawBody: unknown,
-    @Headers() headers: Record<string, string | undefined>,
-  ) {
-    const claims = await this.auth.require(headers);
-    const reason = text(readBody(rawBody, ['reason']), 'reason', 3, 500);
-
-    const invoice = await this.change(claims, async (client) => {
-      const lockRes = await client.query(
-        `SELECT * FROM royalty_invoices WHERE id = $1 FOR UPDATE`,
-        [id],
-      );
-      if (lockRes.rows.length === 0) {
-        throw new NotFoundException(`Royalty invoice ${id} not found or hidden by PostgreSQL RLS`);
-      }
-      const inv = lockRes.rows[0];
-      if (inv.status !== 'ISSUED') {
-        throw new ConflictException(`Only ISSUED invoices can be disputed (current: ${inv.status})`);
-      }
-      const res = await client.query(
-        `UPDATE royalty_invoices SET status = 'DISPUTED', dispute_reason = $2
-         WHERE id = $1 RETURNING *`,
-        [id, reason],
-      );
-      await this.kafka.enqueue(client, 'chaincore.royalty.settled', inv.invoice_code, {
-        action: 'DISPUTED',
-        invoiceCode: inv.invoice_code,
-        partnerId: Number(inv.partner_id),
-        storeId: Number(inv.store_id),
-        actor: claims.email,
-      });
-      return res.rows[0];
-    });
-
-    return { invoice };
-  }
-
-  @Post('/v1/royalties/:id/void')
-  @HttpCode(200)
-  async voidRoyaltyInvoice(
-    @Param('id', ParseIntPipe) id: number,
-    @Headers() headers: Record<string, string | undefined>,
-  ) {
-    const claims = await this.auth.require(headers);
-    if (!isHqRole(claims.role)) {
-      throw new ForbiddenException('Only Franchisor HQ can void royalty invoices');
-    }
-
-    const invoice = await this.change(claims, async (client) => {
-      const lockRes = await client.query(
-        `SELECT *, ${SETTLED_EARLY_SQL} AS settled_early FROM royalty_invoices WHERE id = $1 FOR UPDATE`,
-        [id],
-      );
-      if (lockRes.rows.length === 0) {
-        throw new NotFoundException(`Royalty invoice ${id} not found`);
-      }
-      const inv = lockRes.rows[0];
-      // A paid invoice is final, unless it closes a month that was still going on when it was made.
-      if (inv.status === 'VOIDED' || (inv.status === 'PAID' && !inv.settled_early)) {
-        throw new ConflictException(`Cannot void invoice ${inv.invoice_code} with status ${inv.status}`);
-      }
-      const res = await client.query(
-        `UPDATE royalty_invoices SET status = 'VOIDED' WHERE id = $1 RETURNING *`,
-        [id],
-      );
-      // The month is open again, which every console showing it has to learn.
-      await this.kafka.enqueue(client, 'chaincore.royalty.settled', inv.invoice_code, {
-        action: 'VOIDED',
-        invoiceCode: inv.invoice_code,
-        partnerId: Number(inv.partner_id),
-        storeId: Number(inv.store_id),
         actor: claims.email,
       });
       return res.rows[0];

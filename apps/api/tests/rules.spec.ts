@@ -62,14 +62,14 @@ describe('Billing, stock and sign-in rules against real PostgreSQL', () => {
     expect((await sell({ ...sale, periodYm: OPEN }, partner1)).status).toBe(201);
     expect((await sell({ ...sale, storeId: 3 })).status).toBe(201);
 
-    const voided = await api(`/v1/royalties/${settled.data.invoice.id}/void`, { method: 'POST', token: hq });
+    const voided = await api(`/v1/royalties/${settled.data.invoice.id}/void`, { method: 'POST', token: hq, body: { reason: 'Test' } });
     expect(voided.status).toBe(200);
     expect((await sell(sale, partner1)).status).toBe(201);
     const again = await settle(`?period=${ENDED}`);
     expect(Number(again.data.invoice.gross_sales_vnd)).toBe(Number(settled.data.invoice.gross_sales_vnd) + 500 * 62_000);
   });
 
-  it('lets HQ reopen a running month that an earlier release settled, even when it was paid', async () => {
+  it('lets HQ reopen a running month that an earlier release settled', async () => {
     const legacy = await ctx.admin.connect();
     let id: number;
     try {
@@ -94,17 +94,10 @@ describe('Billing, stock and sign-in rules against real PostgreSQL', () => {
     expect((await step('deliver')).status).toBe(409);
     expect((await sell({ storeId: 3, menuItemId: 1, qtySold: 1 })).status).toBe(409);
 
-    const listed = (await api('/v1/royalties', { token: hq })).data.invoices.find((i: any) => i.id === id);
-    expect(listed.settled_early).toBe(true);
-    const voided = await api(`/v1/royalties/${id}/void`, { method: 'POST', token: hq });
+    const voided = await api(`/v1/royalties/${id}/void`, { method: 'POST', token: hq, body: { reason: 'Test' } });
     expect(voided.status).toBe(200);
     expect((await sell({ storeId: 3, menuItemId: 1, qtySold: 1 })).status).toBe(201);
     expect((await step('deliver')).status).toBe(200);
-
-    // A paid invoice of a month that was over stays final.
-    const real = await api(`/v1/stores/3/royalties/settle?period=${ENDED}`, { method: 'POST', token: hq });
-    expect((await api(`/v1/royalties/${real.data.invoice.id}/pay`, { method: 'POST', token: hq })).status).toBe(200);
-    expect((await api(`/v1/royalties/${real.data.invoice.id}/void`, { method: 'POST', token: hq })).status).toBe(409);
   });
 
   it('leaves a counted month alone when its goods arrive later, although it is not settled yet', async () => {

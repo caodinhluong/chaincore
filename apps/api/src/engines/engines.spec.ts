@@ -18,7 +18,10 @@ import { escapeCsvCell, exportBomVarianceCsv, exportRoyaltiesCsv } from './csv.e
 import {
   code,
   email,
+  dateUpToToday,
+  days,
   given,
+  money,
   newPassword,
   periodFromNow,
   periodUpToNow,
@@ -267,6 +270,19 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
       }
     });
 
+    it('takes days that exist and are not in the future, and amounts beyond a database INT', () => {
+      const now = new Date('2026-12-31T17:00:00Z'); // 1 January in Vietnam
+      expect(dateUpToToday({ d: '2027-01-01' }, 'd', now)).toBe('2027-01-01');
+      expect(dateUpToToday({ d: '2024-02-29' }, 'd', now)).toBe('2024-02-29');
+      for (const d of ['2027-01-02', '2026-02-29', '2026-13-01', '1026-01-01', '2026-1-1', '', null, 20261231]) {
+        expect(() => dateUpToToday({ d }, 'd', now)).toThrow(/^d must/);
+      }
+      expect(money({ v: 5_000_000_000 }, 'v', 1)).toBe(5_000_000_000);
+      for (const v of [0, 0.5, -1, 2e15, '5', null]) expect(() => money({ v }, 'v', 1)).toThrow(/v must/);
+      expect(days({ v: 0 }, 'v')).toBe(0);
+      expect(() => days({ v: 366 }, 'v')).toThrow(/v must/);
+    });
+
     it('lets the catalog change from the running month on, at most a year ahead', () => {
       const now = new Date('2026-12-27T00:00:00Z');
       expect(periodFromNow(undefined, 'from', now)).toBe('2026-12');
@@ -375,8 +391,12 @@ describe('ChainCore v2.0 Pure Domain Engines', () => {
           total_due_vnd: 9952000,
           brand_compliant: false,
           max_shrinkage_pct: 14.5,
+          due_on: '2027-01-15',
+          received_vnd: 9000000,
+          outstanding_vnd: 952000,
         },
       ]);
+      expect(royCsv).toContain('14.5,2027-01-15,9000000,952000');
       expect(royCsv).toContain('invoice_code,store_code,store_name');
       expect(royCsv).toContain(`"'=Injected, Store"`);
 

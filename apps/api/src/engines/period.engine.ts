@@ -6,15 +6,19 @@ export function isPeriod(value: unknown): value is string {
   return typeof value === 'string' && PERIOD_RE.test(value);
 }
 
-export function currentPeriod(now: Date = new Date()): string {
+/** The business day as YYYY-MM-DD. */
+export function today(now: Date = new Date()): string {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: BUSINESS_TIME_ZONE,
     year: 'numeric',
     month: '2-digit',
+    day: '2-digit',
   }).formatToParts(now);
   const part = (type: string) => parts.find((p) => p.type === type)!.value;
-  return `${part('year')}-${part('month')}`;
+  return `${part('year')}-${part('month')}-${part('day')}`;
 }
+
+export const currentPeriod = (now: Date = new Date()): string => today(now).slice(0, 7);
 
 export function previousPeriod(period: string): string {
   const [year, month] = period.split('-').map(Number);

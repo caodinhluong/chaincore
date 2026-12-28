@@ -1,3 +1,4 @@
+import { today } from '../src/engines/period.engine';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Api, ENDED, login, OPEN, startApp } from './support';
 
@@ -47,15 +48,17 @@ describe('Layer 4: ChainCore v2.0 High-Concurrency Race & Pooled-RLS Isolation S
   it('2. 10-way concurrent invoice payment & 10-way concurrent supply delivery prevent double-payment and double stock credit', async () => {
     // Get the invoice created in stress test 1
     const list = await api('/v1/royalties', { token: partner1Token });
-    const invId = list.data.invoices[0].id;
+    const { id: invId, total_due_vnd, last_entry_id } = list.data.invoices[0];
+    // Half of it: the amount still open would allow a second one, so only the check of the last entry stops it.
+    const body = { amountVnd: Math.floor(Number(total_due_vnd) / 2), lastEntryId: last_entry_id, method: 'BANK', reference: 'FT1', paidOn: today() };
 
-    // 10 simultaneous pay calls -> strictly 1×200, 9×409
+    // 10 simultaneous pay calls -> strictly 1×201, 9×409
     const payResults = await Promise.all(
       Array.from({ length: 10 }, () =>
-        api(`/v1/royalties/${invId}/pay`, { method: 'POST', token: hqToken }),
+        api(`/v1/royalties/${invId}/payments`, { method: 'POST', token: hqToken, body }),
       ),
     );
-    expect(payResults.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(payResults.filter((r) => r.status === 201)).toHaveLength(1);
     expect(payResults.filter((r) => r.status === 409)).toHaveLength(9);
 
     // Seeded DISPATCHED supply order #1 (SUP-2026-0001: +5000g ING-PEARL for Store #1, baseline received_qty = 70000)

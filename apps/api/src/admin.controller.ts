@@ -18,11 +18,12 @@ import { AdminService } from './admin.service';
 import { toTenant } from './auth.service';
 import { RlsDbService } from './db/rls.service';
 import { hashPassword, temporaryPassword, type TenantRole } from './engines/auth.engine';
-import { type Body as Fields, code, email, given, positiveInt, rate, readBody, text, wholeAmount } from './engines/input.engine';
+import { type Body as Fields, code, days, email, given, positiveInt, rate, readBody, text, wholeAmount } from './engines/input.engine';
 
 type RequestHeaders = Record<string, string | undefined>;
 
-const PARTNER = 'id, code, name, region, royalty_rate, marketing_rate, min_royalty_floor_vnd';
+const PARTNER = 'id, code, name, region, royalty_rate, marketing_rate, min_royalty_floor_vnd, payment_term_days';
+const PARTNER_FIELDS = ['name', 'region', 'royaltyRate', 'marketingRate', 'minRoyaltyFloorVnd', 'paymentTermDays'];
 const STORE = 'id, partner_id, code, name, city, manager_name';
 const USER = 'id, email, display_name, role, partner_id, store_id, disabled_at, must_change_password, created_at';
 
@@ -47,7 +48,7 @@ export class AdminController {
   @Post('partners')
   async createPartner(@Body() rawBody: unknown, @Headers() headers: RequestHeaders) {
     const claims = await this.admin.requireHq(headers);
-    const body = readBody(rawBody, ['code', 'name', 'region', 'royaltyRate', 'marketingRate', 'minRoyaltyFloorVnd']);
+    const body = readBody(rawBody, ['code', ...PARTNER_FIELDS]);
     const values = [
       code(body, 'code'),
       text(body, 'name', 2, 120),
@@ -55,11 +56,12 @@ export class AdminController {
       rate(body, 'royaltyRate'),
       rate(body, 'marketingRate'),
       wholeAmount(body, 'minRoyaltyFloorVnd'),
+      given(body, 'paymentTermDays', () => days(body, 'paymentTermDays')) ?? 15,
     ];
     return this.admin.change(claims, `added partner ${values[0]}`, async (c) => {
       const res = await c.query(
-        `INSERT INTO partners (code, name, region, royalty_rate, marketing_rate, min_royalty_floor_vnd)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${PARTNER}`,
+        `INSERT INTO partners (code, name, region, royalty_rate, marketing_rate, min_royalty_floor_vnd, payment_term_days)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${PARTNER}`,
         values,
       );
       return { partner: res.rows[0] };
@@ -73,19 +75,21 @@ export class AdminController {
     @Headers() headers: RequestHeaders,
   ) {
     const claims = await this.admin.requireHq(headers);
-    const body = readBody(rawBody, ['name', 'region', 'royaltyRate', 'marketingRate', 'minRoyaltyFloorVnd']);
+    const body = readBody(rawBody, PARTNER_FIELDS);
     const values = [
       given(body, 'name', () => text(body, 'name', 2, 120)),
       given(body, 'region', () => text(body, 'region', 2, 120)),
       given(body, 'royaltyRate', () => rate(body, 'royaltyRate')),
       given(body, 'marketingRate', () => rate(body, 'marketingRate')),
       given(body, 'minRoyaltyFloorVnd', () => wholeAmount(body, 'minRoyaltyFloorVnd')),
+      given(body, 'paymentTermDays', () => days(body, 'paymentTermDays')),
     ];
     return this.admin.change(claims, `changed partner ${id}: ${JSON.stringify(body)}`, async (c) => {
       const res = await c.query(
         `UPDATE partners SET name = COALESCE($2, name), region = COALESCE($3, region),
            royalty_rate = COALESCE($4, royalty_rate), marketing_rate = COALESCE($5, marketing_rate),
-           min_royalty_floor_vnd = COALESCE($6, min_royalty_floor_vnd)
+           min_royalty_floor_vnd = COALESCE($6, min_royalty_floor_vnd),
+           payment_term_days = COALESCE($7, payment_term_days)
          WHERE id = $1 RETURNING ${PARTNER}`,
         [id, ...values],
       );
