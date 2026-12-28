@@ -20,6 +20,7 @@ const PARTNER_FIELDS: Field[] = [
   { name: "royaltyRate", label: "Royalty (%)", type: "number", max: 50, step: "any", send: share },
   { name: "marketingRate", label: "Marketing fund (%)", type: "number", max: 50, step: "any", send: share },
   { name: "minRoyaltyFloorVnd", label: "Minimum royalty per month (VND)", type: "number", send: Number },
+  { name: "paymentTermDays", label: "Days to pay an invoice", type: "number", max: 365, send: Number },
 ];
 
 export default function AdminPanel({ ownId, onChanged }: AdminPanelProps) {
@@ -79,6 +80,7 @@ export default function AdminPanel({ ownId, onChanged }: AdminPanelProps) {
       p.region,
       `${percent(p.royalty_rate)}% + ${percent(p.marketing_rate)}%`,
       fmtVND(p.min_royalty_floor_vnd),
+      `${p.payment_term_days} days`,
     ],
     values: {
       code: p.code,
@@ -87,6 +89,7 @@ export default function AdminPanel({ ownId, onChanged }: AdminPanelProps) {
       royaltyRate: percent(p.royalty_rate),
       marketingRate: percent(p.marketing_rate),
       minRoyaltyFloorVnd: String(p.min_royalty_floor_vnd),
+      paymentTermDays: String(p.payment_term_days),
     },
   }));
   const storeRows: EntityRow[] = data.stores.map((s) => ({
@@ -178,11 +181,12 @@ export default function AdminPanel({ ownId, onChanged }: AdminPanelProps) {
         kind="partners"
         title="Partners"
         one="partner"
-        columns={["Code", "Name", "Region", "Royalty + marketing", "Monthly minimum"]}
+        columns={["Code", "Name", "Region", "Royalty + marketing", "Monthly minimum", "To pay in"]}
         rows={partnerRows}
         fields={() => PARTNER_FIELDS}
         busy={busy}
-        editNote="New rates apply to every month that is not settled yet. Existing invoices keep theirs."
+        editNote="New terms apply to every month that is not settled yet. Existing invoices keep theirs."
+        initial={{ paymentTermDays: "15" }}
         onSave={save("partners")}
       />
       <EntitySection

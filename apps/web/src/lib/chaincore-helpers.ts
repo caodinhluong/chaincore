@@ -10,16 +10,20 @@ export function isHq(role?: TenantRole | null): boolean {
   return role === "HQ";
 }
 
-/** The running month in the business time zone, as YYYY-MM. The API decides by the same rule. */
-export function currentPeriod(now: Date = new Date()): string {
+/** The day in the business time zone, as YYYY-MM-DD. The API decides by the same rule. */
+export function today(now: Date = new Date()): string {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Ho_Chi_Minh",
     year: "numeric",
     month: "2-digit",
+    day: "2-digit",
   }).formatToParts(now);
   const part = (type: string) => parts.find((p) => p.type === type)?.value;
-  return `${part("year")}-${part("month")}`;
+  return `${part("year")}-${part("month")}-${part("day")}`;
 }
+
+/** The running month, as YYYY-MM. */
+export const currentPeriod = (now: Date = new Date()): string => today(now).slice(0, 7);
 
 /** The running month and those before it, newest first. */
 export function recentPeriods(count: number, now: Date = new Date()): string[] {

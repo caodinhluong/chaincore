@@ -20,11 +20,11 @@ import AdminPanel from "@/components/AdminPanel";
 import AuthGate from "@/components/AuthGate";
 import CatalogPanel from "@/components/CatalogPanel";
 import PasswordForm from "@/components/PasswordForm";
+import RoyaltyPanel from "@/components/RoyaltyPanel";
 import {
   createSupplyOrder,
   deliverSupplyOrder,
   dispatchSupplyOrder,
-  disputeRoyaltyInvoice,
   downloadCsv,
   fetchBomVariance,
   fetchCatalog,
@@ -38,12 +38,10 @@ import {
   isOtherSession,
   logout,
   openEventStream,
-  payRoyaltyInvoice,
   recordPosSale,
   SESSION_ENDED,
   settleStoreRoyalty,
   upsertInventoryAudit,
-  voidRoyaltyInvoice,
   type AuthSession,
   type BomVarianceResponse,
   type CatalogResponse,
@@ -57,7 +55,6 @@ import {
   complianceLabel,
   currentPeriod,
   DEMO_BUILD,
-  invoiceStatusBadgeClass,
   isHq as isHqRole,
   priceIn,
   recentPeriods,
@@ -377,51 +374,6 @@ export default function ChainCoreConsole() {
       setTab("royalties");
     } catch (e) {
       setBanner({ kind: "err", text: e instanceof Error ? e.message : "Settlement failed" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handlePayInvoice = async (id: number) => {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await payRoyaltyInvoice(id);
-      setBanner({
-        kind: "ok",
-        text: `Marked ${res.invoice.invoice_code} PAID.`,
-      });
-      await refreshAll();
-    } catch (e) {
-      setBanner({ kind: "err", text: e instanceof Error ? e.message : "Payment failed" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDisputeInvoice = async (id: number) => {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await disputeRoyaltyInvoice(id, "Variance audit under regional review");
-      setBanner({ kind: "ok", text: `Disputed ${res.invoice.invoice_code}.` });
-      await refreshAll();
-    } catch (e) {
-      setBanner({ kind: "err", text: e instanceof Error ? e.message : "Dispute failed" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleVoidInvoice = async (id: number) => {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await voidRoyaltyInvoice(id);
-      setBanner({ kind: "ok", text: `Voided ${res.invoice.invoice_code} (period unlocked for re-settlement).` });
-      await refreshAll();
-    } catch (e) {
-      setBanner({ kind: "err", text: e instanceof Error ? e.message : "Void failed" });
     } finally {
       setBusy(false);
     }
@@ -1068,98 +1020,7 @@ export default function ChainCoreConsole() {
         )}
 
         {/* TAB 2: RLS-Scoped Royalty Invoice Ledger */}
-        {tab === "royalties" && (
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-            <h2 className="text-sm font-bold text-white">
-              Settled Franchise Royalty Invoices (Filtered by PostgreSQL FORCE RLS)
-            </h2>
-            {invoices.length === 0 ? (
-              <p className="mt-4 text-xs text-slate-400">
-                No invoices settled for visible stores yet. Click &ldquo;Settle Royalty &amp; Emit Kafka Event&rdquo; in the BOM tab.
-              </p>
-            ) : (
-              <div className="mt-4 overflow-x-auto">
-                <table data-testid="royalty-table" className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
-                    <tr>
-                      <th className="py-2 pr-3">Invoice</th>
-                      <th className="py-2 pr-3">Store</th>
-                      <th className="py-2 pr-3">Status</th>
-                      <th className="py-2 pr-3">Rebate</th>
-                      <th className="py-2 pr-3">Total Due</th>
-                      <th className="py-2">Lifecycle Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/70">
-                    {invoices.map((inv) => (
-                      <tr key={inv.id} data-testid={`invoice-row-${inv.store_code}`}>
-                        <td className="py-2.5 pr-3 font-mono font-bold text-fuchsia-300">
-                          {inv.invoice_code}
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          {inv.store_code} — {inv.store_name}
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <span
-                            data-testid={`invoice-status-${inv.store_code}`}
-                            className={`rounded border px-2 py-0.5 text-[10px] font-bold ${invoiceStatusBadgeClass(
-                              inv.status,
-                            )}`}
-                          >
-                            {inv.status}
-                          </span>
-                        </td>
-                        <td className="py-2.5 pr-3 font-mono text-emerald-400">
-                          -{fmtVND(inv.compliance_rebate_vnd)}
-                        </td>
-                        <td className="py-2.5 pr-3 font-mono font-bold text-white">
-                          {fmtVND(inv.total_due_vnd)}
-                        </td>
-                        <td className="py-2.5">
-                          <div className="flex flex-wrap gap-1.5">
-                            {isHq && (inv.status === "ISSUED" || inv.status === "DISPUTED") && (
-                              <button
-                                type="button"
-                                data-testid={`btn-pay-invoice-${inv.store_code}`}
-                                disabled={busy}
-                                onClick={() => handlePayInvoice(inv.id)}
-                                className="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
-                              >
-                                Confirm Payment
-                              </button>
-                            )}
-                            {inv.status === "ISSUED" && (
-                              <button
-                                type="button"
-                                data-testid={`btn-dispute-invoice-${inv.store_code}`}
-                                disabled={busy}
-                                onClick={() => handleDisputeInvoice(inv.id)}
-                                className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[10px] font-bold text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
-                              >
-                                Dispute
-                              </button>
-                            )}
-                            {isHq && inv.status !== "VOIDED" && (inv.status !== "PAID" || inv.settled_early) && (
-                              <button
-                                type="button"
-                                data-testid={`btn-void-invoice-${inv.store_code}`}
-                                disabled={busy}
-                                onClick={() => handleVoidInvoice(inv.id)}
-                                className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[10px] font-bold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
-                              >
-                                Void
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
+        {tab === "royalties" && <RoyaltyPanel invoices={invoices} isHq={isHq} onChanged={refreshAll} />}
 
         {/* TAB 3: Central Kitchen Supply Orders */}
         {tab === "supply" && (
