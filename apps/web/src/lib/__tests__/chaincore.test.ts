@@ -59,7 +59,7 @@ describe("ChainCore v2.0 Multi-Tenant RBAC & UI Helpers", () => {
     expect(complianceLabel(false, ["SHRINKAGE_ALERT", "MISSING_AUDIT"])).toContain("COUNT MISSING");
     expect(complianceLabel(false, ["UNDER_PORTION_ALERT", "NORMAL"])).toContain("UNDER-PORTIONED");
     expect(complianceLabel(false, ["UNDER_PORTION_ALERT", "UNEXPECTED_USAGE"])).toContain("SHRINKAGE");
-    // Between 5% and 8% no line raises an alert, the rebate is lost all the same.
+    // Between the limits for rebate and alert no line raises an alert, the rebate is lost all the same.
     expect(complianceLabel(false, ["NORMAL"])).toContain("SHRINKAGE");
   });
 

@@ -9,7 +9,7 @@ export interface Field {
   label: string;
   type?: "text" | "email" | "number";
   max?: number;
-  step?: "any";
+  step?: "any" | number;
   options?: Array<{ value: string; label: string }>;
   /** Cannot be changed later. */
   onlyNew?: boolean;

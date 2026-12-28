@@ -226,7 +226,18 @@ export interface CatalogResponse {
     retail_price_vnd: number;
   }>;
   menuPrices: MenuPrice[];
-  ingredients: Array<{ id: number; code: string; name: string; unit: string; unit_cost_vnd: number; active: boolean }>;
+  ingredients: Array<{
+    id: number;
+    code: string;
+    name: string;
+    unit: string;
+    unit_cost_vnd: number;
+    active: boolean;
+    min_order_qty: number;
+    /** Above this difference there is an alert; up to rebate_pct a store earns the rebate. */
+    alert_pct: number;
+    rebate_pct: number;
+  }>;
   bomRecipes: RecipeRow[];
   plannedRecipes: RecipeRow[];
 }
@@ -254,6 +265,9 @@ export interface BomVarianceResponse {
       variancePct: number | null;
       varianceCostVnd: number | null;
       status: VarianceStatus;
+      /** Missing in months that an earlier release has settled. */
+      alertPct?: number;
+      rebatePct?: number;
     }>;
     totalTheoreticalCostVnd: number;
     totalActualCostVnd: number;
@@ -313,6 +327,13 @@ export interface SupplyOrderRow {
   total_cost_vnd: string;
   notes?: string | null;
   created_by: string;
+  received_by: string | null;
+  delivery_note: string | null;
+  checked_by: string | null;
+  checked_at: string | null;
+  check_note: string | null;
+  cancelled_by: string | null;
+  cancel_reason: string | null;
   created_at: string;
   items: Array<{
     id: number;
@@ -321,6 +342,11 @@ export interface SupplyOrderRow {
     ingredient_name: string;
     unit: string;
     qty_ordered: number;
+    /** Null until the order is delivered. */
+    qty_received: number | null;
+    /** What HQ found. It counts instead. */
+    qty_checked: number | null;
+    received_vnd: string | null;
     unit_cost_vnd: number;
     subtotal_vnd: string;
   }>;
@@ -428,11 +454,20 @@ export const createSupplyOrder = (payload: {
 export const dispatchSupplyOrder = (id: number) =>
   apiFetch<{ order: SupplyOrderRow }>(`/v1/supply-orders/${id}/dispatch`, { method: "POST" });
 
-export const deliverSupplyOrder = (id: number) =>
-  apiFetch<{ order: SupplyOrderRow; creditedLines: number }>(
-    `/v1/supply-orders/${id}/deliver`,
-    { method: "POST" },
-  );
+export const deliverSupplyOrder = (
+  id: number,
+  body: { note: string; items: Array<{ ingredientId: number; qtyReceived: number }> },
+) => send<{ order: SupplyOrderRow }>("POST", `/v1/supply-orders/${id}/deliver`, body);
+
+/** `checkedAt` is the last check the user saw, so that nobody takes back the check of a colleague. */
+export const checkDelivery = (
+  id: number,
+  body: { note: string; checkedAt: string | null; items: Array<{ ingredientId: number; qtyReceived: number }> },
+) => send<{ order: SupplyOrderRow }>("POST", `/v1/supply-orders/${id}/check`, body);
+
+/** `status` is the one the user saw: goods that have left in the meantime are another matter. */
+export const cancelSupplyOrder = (id: number, reason: string, status: SupplyOrderRow["status"]) =>
+  send<{ order: SupplyOrderRow }>("POST", `/v1/supply-orders/${id}/cancel`, { reason, status });
 
 export const fetchEvents = () =>
   apiFetch<{ redpandaConnected: boolean; events: StreamEventRow[] }>("/v1/events");

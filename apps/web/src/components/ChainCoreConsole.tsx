@@ -8,7 +8,6 @@ import {
   Coins,
   Download,
   KeyRound,
-  PackageCheck,
   Radio,
   ShieldAlert,
   ShieldCheck,
@@ -21,10 +20,9 @@ import AuthGate from "@/components/AuthGate";
 import CatalogPanel from "@/components/CatalogPanel";
 import PasswordForm from "@/components/PasswordForm";
 import RoyaltyPanel from "@/components/RoyaltyPanel";
+import SupplyOrders from "@/components/SupplyOrders";
 import {
   createSupplyOrder,
-  deliverSupplyOrder,
-  dispatchSupplyOrder,
   downloadCsv,
   fetchBomVariance,
   fetchCatalog,
@@ -58,7 +56,6 @@ import {
   isHq as isHqRole,
   priceIn,
   recentPeriods,
-  supplyStatusBadgeClass,
   varianceTone,
 } from "@/lib/chaincore-helpers";
 
@@ -90,7 +87,7 @@ export default function ChainCoreConsole() {
   // Central Kitchen supply order form state
   const [supplyStoreId, setSupplyStoreId] = useState<number>(1);
   const [supplyIngChoice, setSupplyIngId] = useState<number | null>(null);
-  const [supplyQty, setSupplyQty] = useState<number>(1000);
+  const [supplyQty, setSupplyQty] = useState("1000");
   const [supplyNotes, setSupplyNotes] = useState<string>("Scheduled Central Kitchen restock");
 
   const [tab, setTab] = useState<"bom" | "royalties" | "supply" | "events" | "catalog" | "admin">("bom");
@@ -387,7 +384,7 @@ export default function ChainCoreConsole() {
       const res = await createSupplyOrder({
         storeId: supplyStoreId,
         notes: supplyNotes,
-        items: [{ ingredientId: supplyIngId, qtyOrdered: supplyQty }],
+        items: [{ ingredientId: supplyIngId, qtyOrdered: Number(supplyQty) }],
       });
       setBanner({
         kind: "ok",
@@ -401,39 +398,10 @@ export default function ChainCoreConsole() {
     }
   };
 
-  const handleDispatchSupply = async (id: number) => {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await dispatchSupplyOrder(id);
-      setBanner({ kind: "ok", text: `HQ Central Kitchen dispatched ${res.order.order_code}.` });
-      await refreshAll();
-    } catch (err) {
-      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Dispatch failed" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDeliverSupply = async (id: number) => {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await deliverSupplyOrder(id);
-      setBanner({
-        kind: "ok",
-        text: `Delivered ${res.order.order_code} — atomically credited received_qty!`,
-      });
-      await refreshAll();
-      if (selectedStoreId) {
-        const refreshedBom = await fetchBomVariance(selectedStoreId, period);
-        setBom(refreshedBom);
-      }
-    } catch (err) {
-      setBanner({ kind: "err", text: err instanceof Error ? err.message : "Delivery failed" });
-    } finally {
-      setBusy(false);
-    }
+  const handleSupplyChanged = async () => {
+    await refreshAll();
+    // Loads the analysis of the store that is selected by then.
+    setMasterDataVersion((v) => v + 1);
   };
 
   const handleExportCsv = async (path: string, filename: string) => {
@@ -857,6 +825,11 @@ export default function ChainCoreConsole() {
                               className={`py-2.5 pr-3 font-mono font-bold ${varianceTone(r.status).text}`}
                             >
                               {r.variancePct === null ? "—" : `${r.variancePct > 0 ? "+" : ""}${r.variancePct}%`}
+                              {r.alertPct !== undefined && (
+                                <div className="whitespace-nowrap font-sans text-[10px] font-normal text-slate-500">
+                                  rebate up to {r.rebatePct}%, alert above {r.alertPct}%
+                                </div>
+                              )}
                             </td>
                             <td className="py-2.5 pr-3 font-mono text-slate-300">
                               {r.varianceCostVnd === null ? "—" : fmtVND(r.varianceCostVnd)}
@@ -1062,10 +1035,11 @@ export default function ChainCoreConsole() {
                 <input
                   type="number"
                   data-testid="input-supply-qty"
-                  min={100}
-                  step={100}
+                  required
+                  min={orderable.find((i) => i.id === supplyIngId)?.min_order_qty}
+                  step="any"
                   value={supplyQty}
-                  onChange={(e) => setSupplyQty(Number(e.target.value) || 100)}
+                  onChange={(e) => setSupplyQty(e.target.value)}
                   className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                 />
                 <button
@@ -1086,78 +1060,7 @@ export default function ChainCoreConsole() {
               />
             </form>
 
-            <div data-testid="supply-orders-list" className="space-y-3">
-              {supplyOrders.map((ord) => (
-                <div
-                  key={ord.id}
-                  data-testid={`supply-card-${ord.order_code}`}
-                  className="rounded-xl border border-slate-800 bg-slate-900/60 p-4"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-bold text-fuchsia-300">
-                          {ord.order_code}
-                        </span>
-                        <span
-                          data-testid={`supply-status-${ord.order_code}`}
-                          className={`rounded border px-2 py-0.5 text-[10px] font-bold ${supplyStatusBadgeClass(
-                            ord.status,
-                          )}`}
-                        >
-                          {ord.status}
-                        </span>
-                        <span className="text-xs font-semibold text-white">
-                          {ord.store_code} — {ord.store_name}
-                        </span>
-                      </div>
-                      <div className="mt-1 text-[11px] text-slate-400">
-                        Total: <strong>{fmtVND(ord.total_cost_vnd)}</strong> • Requested by{" "}
-                        {ord.created_by}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap gap-2">
-                      {isHq && ord.status === "PENDING" && (
-                        <button
-                          type="button"
-                          data-testid={`btn-dispatch-supply-${ord.order_code}`}
-                          disabled={busy}
-                          onClick={() => handleDispatchSupply(ord.id)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-sky-500 disabled:opacity-50"
-                        >
-                          <Truck className="h-3.5 w-3.5" />
-                          Dispatch (HQ)
-                        </button>
-                      )}
-                      {ord.status === "DISPATCHED" && (
-                        <button
-                          type="button"
-                          data-testid={`btn-deliver-supply-${ord.order_code}`}
-                          disabled={busy}
-                          onClick={() => handleDeliverSupply(ord.id)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
-                        >
-                          <PackageCheck className="h-3.5 w-3.5" />
-                          Confirm Delivery (+Received Qty)
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-800 pt-2.5 text-[11px]">
-                    {ord.items.map((it) => (
-                      <span
-                        key={it.id}
-                        className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-slate-300"
-                      >
-                        <strong className="font-mono text-fuchsia-300">{it.ingredient_code}</strong>{" "}
-                        × {it.qty_ordered.toLocaleString()} {it.unit} ({fmtVND(it.subtotal_vnd)})
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <SupplyOrders orders={supplyOrders} isHq={isHq} onChanged={handleSupplyChanged} />
           </div>
         )}
 

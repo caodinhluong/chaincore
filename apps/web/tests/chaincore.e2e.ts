@@ -113,8 +113,26 @@ test.describe.serial(
       await page.getByTestId(/^btn-dispatch-supply-SUP-\d{4}-0002$/).click();
       await expect(page.getByTestId(/^supply-status-SUP-\d{4}-0002$/)).toHaveText("DISPATCHED");
 
+      // 1,500 were ordered and 1,200 arrive
       await page.getByTestId(/^btn-deliver-supply-SUP-\d{4}-0002$/).click();
+      await page.getByTestId(/^field-received-/).fill("1200");
+      await page.getByTestId("field-supply-note").fill("One bag was torn");
+      await page.getByTestId("btn-save-supply").click();
       await expect(page.getByTestId(/^supply-status-SUP-\d{4}-0002$/)).toHaveText("DELIVERED");
+      await expect(page.getByTestId(/^supply-item-SUP-\d{4}-0002-/)).toContainText("received 1,200");
+
+      // HQ confirmed the delivery itself. It corrects the number, and the first one stays visible.
+      await page.getByTestId(/^btn-check-supply-SUP-\d{4}-0002$/).click();
+      await page.getByTestId(/^field-received-/).fill("1300");
+      await page.getByTestId("field-supply-note").fill("Weighed again");
+      await page.getByTestId("btn-save-supply").click();
+      await expect(page.getByTestId(/^supply-item-SUP-\d{4}-0002-/)).toContainText("received 1,300 g (the store said 1,200)");
+
+      await page.getByTestId("btn-create-supply").click();
+      await page.getByTestId(/^btn-cancel-supply-SUP-\d{4}-0003$/).click();
+      await page.getByTestId("field-supply-note").fill("Ordered twice");
+      await page.getByTestId("btn-save-supply").click();
+      await expect(page.getByTestId(/^supply-status-SUP-\d{4}-0003$/)).toHaveText("CANCELLED");
 
       // Verify Redpanda-consumed domain events in Tab 4
       await page.getByTestId("tab-events").click();
